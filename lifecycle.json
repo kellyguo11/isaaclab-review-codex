@@ -1,0 +1,33 @@
+{
+  "repository": "isaac-sim/IsaacLab",
+  "chauffeurs": ["AntoineRichard", "ooctipus", "StafaH", "hujc7", "matthewtrepte", "temiroff", "maxkra15", "pbarejko", "BigTailFox", "kellyguo11"],
+  "fairness_days": 14,
+  "overdue_days": 7,
+  "max_active_weight": 6,
+  "max_backlog_assignments_per_poll": 3,
+  "auto_enroll_backlog": true,
+  "backlog_prs_per_day": 2,
+  "max_triages_per_poll": 3,
+  "max_model_calls_per_day": 30,
+  "minimum_confidence": 0.75,
+  "size_weights": [[100, 1], [500, 2], [1500, 3], [null, 5]],
+  "areas": {
+    "assets": "^source/isaaclab_assets/",
+    "tasks": "^source/isaaclab_tasks[^/]*/",
+    "sensors": "/sensors/",
+    "actuators": "/actuators/",
+    "controllers": "/controllers/",
+    "rl": "^(source/isaaclab_rl/|scripts/reinforcement_learning/)",
+    "mimic": "^(source/isaaclab_mimic/|scripts/imitation_learning/)",
+    "teleop": "^source/isaaclab_teleop/",
+    "simulation": "^source/(isaaclab_(newton|isaacsim|ov)/|isaaclab/isaaclab/(sim|assets|scene)/)",
+    "docs": "(^docs/|(^|/)README\\.md$)",
+    "ci": "^(\\.github/|docker/|tools/)",
+    "core": "^source/isaaclab/"
+  },
+  "backends": {
+    "physx": "^source/isaaclab_isaacsim/",
+    "newton": "^source/isaaclab_newton/",
+    "ovphysx": "^source/isaaclab_ov/"
+  }
+}

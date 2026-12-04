@@ -279,9 +279,9 @@ def review_pull_request(
     )
 
 
-def _verify_installation_token(repository: str, token: str) -> None:
+def _verify_installation_token(repository: str, token: str, **request_options: Any) -> None:
     """Verify an installation token is scoped to exactly the target repository."""
-    repositories = _github_paginate("/installation/repositories", token)
+    repositories = _github_paginate("/installation/repositories", token, **request_options)
     accessible_repositories = {str(item.get("full_name")) for item in repositories}
     if accessible_repositories != {repository}:
         raise RuntimeError(
@@ -296,6 +296,7 @@ def _github_json(
     token: str,
     method: str = "GET",
     payload: dict[str, Any] | None = None,
+    **request_options: Any,
 ) -> dict[str, Any] | list[Any]:
     """Call a GitHub JSON API endpoint."""
     return _request_json(
@@ -305,15 +306,16 @@ def _github_json(
         payload=payload,
         accept="application/vnd.github+json",
         extra_headers={"X-GitHub-Api-Version": _GITHUB_API_VERSION},
+        **request_options,
     )
 
 
-def _github_paginate(path: str, token: str) -> list[dict[str, Any]]:
+def _github_paginate(path: str, token: str, **request_options: Any) -> list[dict[str, Any]]:
     """Return all objects from a paginated GitHub endpoint."""
     separator = "&" if "?" in path else "?"
     items: list[dict[str, Any]] = []
     for page in range(1, 101):
-        response = _github_json(f"{path}{separator}per_page=100&page={page}", token)
+        response = _github_json(f"{path}{separator}per_page=100&page={page}", token, **request_options)
         if isinstance(response, dict):
             page_items = response.get("repositories")
         else:

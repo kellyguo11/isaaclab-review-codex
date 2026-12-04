@@ -82,19 +82,33 @@ class _CommandPollState:
 class GitHubAppTokenProvider:
     """Mint repository-scoped GitHub App installation tokens."""
 
-    def __init__(self, repository: str, client_id: str, private_key_path: Path):
+    def __init__(
+        self,
+        repository: str,
+        client_id: str,
+        private_key_path: Path,
+        *,
+        projects: bool = False,
+        timeout_seconds: float | None = None,
+    ):
         """Initialize the token provider.
 
         Args:
             repository: Repository in ``owner/name`` form.
             client_id: GitHub App client ID.
             private_key_path: App private key PEM file.
+            projects: Include organization Projects access for the lifecycle worker.
+            timeout_seconds: Override request timeouts without retrying uncertain mutations.
         """
         _split_repository(repository)
         _validate_private_key(private_key_path)
         self._repository = repository
         self._client_id = client_id
         self._private_key_path = private_key_path
+        self._projects = projects
+        self._request_options = (
+            {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds, "max_attempts": 1}
+        )
         self._tokens: dict[bool, _CachedToken] = {}
 
     def get_token(self, write: bool) -> str:
@@ -118,7 +132,7 @@ class GitHubAppTokenProvider:
         access = "write" if write else "read-only"
         automated_review._progress(f"Minting a short-lived {access} GitHub App installation token.")
         app_jwt = _create_app_jwt(self._client_id, self._private_key_path)
-        app = _github_app_json("/app", app_jwt)
+        app = _github_app_json("/app", app_jwt, **self._request_options)
         if not isinstance(app, dict) or app.get("slug") != _EXPECTED_APP_SLUG:
             raise RuntimeError(f"Private key does not authenticate {_EXPECTED_APP_SLUG}.")
         automated_review._progress(f"Authenticated GitHub App identity: {_EXPECTED_APP_SLUG}.")
@@ -126,6 +140,7 @@ class GitHubAppTokenProvider:
         installation = _github_app_json(
             f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repository_name, safe='')}/installation",
             app_jwt,
+            **self._request_options,
         )
         if not isinstance(installation, dict) or not isinstance(installation.get("id"), int):
             raise RuntimeError(f"GitHub App is not installed on {self._repository}.")
@@ -138,6 +153,8 @@ class GitHubAppTokenProvider:
         }
         if write:
             permissions["issues"] = "write"
+        if self._projects:
+            permissions["organization_projects"] = "write" if write else "read"
         response = _github_app_json(
             f"/app/installations/{installation['id']}/access_tokens",
             app_jwt,
@@ -146,6 +163,7 @@ class GitHubAppTokenProvider:
                 "repositories": [repository_name],
                 "permissions": permissions,
             },
+            **self._request_options,
         )
         if not isinstance(response, dict):
             raise RuntimeError("GitHub returned an invalid installation-token response.")
@@ -158,11 +176,12 @@ class GitHubAppTokenProvider:
             "contents": "read",
             "pull_requests": pull_request_access,
             **({"issues": "write"} if write else {}),
+            **({"organization_projects": "write" if write else "read"} if self._projects else {}),
         }
         if any(permissions.get(name) != access for name, access in expected_permissions.items()):
             raise RuntimeError(f"GitHub returned unexpected installation-token permissions: {permissions}.")
 
-        automated_review._verify_installation_token(self._repository, token)
+        automated_review._verify_installation_token(self._repository, token, **self._request_options)
         expiration = datetime.datetime.fromtimestamp(expires_at, tz=datetime.timezone.utc).strftime(
             "%Y-%m-%d %H:%M UTC"
         )
@@ -259,7 +278,7 @@ def _reject_personal_github_credentials() -> None:
         )
 
 
-def _load_configuration() -> BotConfiguration:
+def _load_configuration(*, require_inference: bool = True) -> BotConfiguration:
     """Load and validate runtime configuration from environment variables."""
     repository = os.environ.get("GITHUB_REPOSITORY", _DEFAULT_REPOSITORY).strip()
     client_id = os.environ.get("ISAACLAB_REVIEW_APP_CLIENT_ID", _DEFAULT_CLIENT_ID).strip()
@@ -290,7 +309,9 @@ def _load_configuration() -> BotConfiguration:
         repository=repository,
         client_id=client_id,
         private_key_path=private_key_path,
-        inference_api_key=_required_env("NVIDIA_INFERENCE_API_KEY"),
+        inference_api_key=_required_env("NVIDIA_INFERENCE_API_KEY")
+        if require_inference
+        else os.environ.get("NVIDIA_INFERENCE_API_KEY", ""),
         review_models=review_models,
         max_concurrent_model_requests=max_concurrent_model_requests,
     )
@@ -376,6 +397,7 @@ def _github_app_json(
     token: str,
     method: str = "GET",
     payload: dict[str, Any] | None = None,
+    **request_options: Any,
 ) -> dict[str, Any] | list[Any]:
     """Call a GitHub endpoint using an App JWT."""
     return automated_review._request_json(
@@ -385,6 +407,7 @@ def _github_app_json(
         payload=payload,
         accept="application/vnd.github+json",
         extra_headers={"X-GitHub-Api-Version": automated_review._GITHUB_API_VERSION},
+        **request_options,
     )
 
 

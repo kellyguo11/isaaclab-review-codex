@@ -179,6 +179,10 @@ Codex login, or `~/.codex/auth.json`.
 
 Only one machine should run the continuous watcher at a time.
 
+The independently deployed PR queue worker is documented in [LIFECYCLE.md](LIFECYCLE.md).
+It uses a separate checkout, configuration, database, and service. Its default
+service runs a preview with inference disabled.
+
 ## 1. Clone on a new machine
 
 ```bash

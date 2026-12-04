@@ -1,0 +1,28 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+[Unit]
+Description=Isaac Lab PR lifecycle and triage worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=ISAACLAB_LIFECYCLE_ENV_FILE=%h/.config/isaaclab-pr-lifecycle/environment
+EnvironmentFile=%h/.config/isaaclab-pr-lifecycle/environment
+ExecStart=/usr/bin/env bash ${ISAACLAB_LIFECYCLE_DIR}/launch_review_bot.sh --lifecycle --watch --no-llm --poll-interval 10 --reconcile-interval 60 --config %h/.config/isaaclab-pr-lifecycle/lifecycle.json
+Restart=always
+RestartSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStopSec=20
+MemoryMax=512M
+Nice=10
+
+[Install]
+WantedBy=default.target

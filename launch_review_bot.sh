@@ -9,15 +9,23 @@ set -euo pipefail
 : "${HOME:?HOME must be set}"
 
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-readonly DEFAULT_ENV_FILE="${HOME}/.config/isaaclab-review-bot/environment"
-readonly REVIEW_BOT_ENV_FILE="${ISAACLAB_REVIEW_BOT_ENV_FILE:-${DEFAULT_ENV_FILE}}"
+bot_entrypoint="local_review_bot.py"
+bot_environment="${ISAACLAB_REVIEW_BOT_ENV_FILE:-${HOME}/.config/isaaclab-review-bot/environment}"
+if [[ "${1:-}" == "--lifecycle" ]]; then
+    bot_entrypoint="pr_lifecycle.py"
+    bot_environment="${ISAACLAB_LIFECYCLE_ENV_FILE:-${HOME}/.config/isaaclab-pr-lifecycle/environment}"
+    shift
+fi
+readonly REVIEW_BOT_ENV_FILE="${bot_environment}"
 
 fail() {
     printf 'isaaclab-review-bot: %s\n' "$1" >&2
     exit 1
 }
 
-command -v uv >/dev/null 2>&1 || fail "uv is not installed or is not on PATH"
+if [[ "${bot_entrypoint}" == "local_review_bot.py" ]]; then
+    command -v uv >/dev/null 2>&1 || fail "uv is not installed or is not on PATH"
+fi
 command -v stat >/dev/null 2>&1 || fail "stat is not installed or is not on PATH"
 [[ -f "${REVIEW_BOT_ENV_FILE}" ]] || fail "environment file not found: ${REVIEW_BOT_ENV_FILE}"
 [[ -r "${REVIEW_BOT_ENV_FILE}" ]] || fail "environment file is not readable: ${REVIEW_BOT_ENV_FILE}"
@@ -40,4 +48,8 @@ if (( $# == 0 )); then
     set -- --watch
 fi
 
-exec uv --directory "${SCRIPT_DIR}" run --no-project python -u "${SCRIPT_DIR}/local_review_bot.py" "$@"
+if [[ "${bot_entrypoint}" == "pr_lifecycle.py" ]]; then
+    [[ -x "${SCRIPT_DIR}/.venv/bin/python" ]] || fail "run uv sync --locked in the lifecycle checkout first"
+    exec "${SCRIPT_DIR}/.venv/bin/python" -u "${SCRIPT_DIR}/${bot_entrypoint}" "$@"
+fi
+exec uv --directory "${SCRIPT_DIR}" run --no-project python -u "${SCRIPT_DIR}/${bot_entrypoint}" "$@"

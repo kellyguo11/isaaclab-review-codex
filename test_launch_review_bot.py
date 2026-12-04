@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -69,3 +70,30 @@ def test_launcher_requires_an_owner_only_environment_file(tmp_path: Path) -> Non
 
     assert result.returncode == 1
     assert "environment file must be owner-only" in result.stderr
+
+
+def test_lifecycle_launcher_uses_its_own_environment_and_prepared_python_without_uv(tmp_path: Path) -> None:
+    checkout = tmp_path / "lifecycle"
+    checkout.mkdir()
+    launcher = checkout / "launch_review_bot.sh"
+    shutil.copy2(_LAUNCHER, launcher)
+    python = checkout / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text(
+        '#!/bin/bash\nprintf "args=%s\\n" "$*"\nprintf "env=%s\\n" "$LIFECYCLE_TEST"\nprintf "token=%s\\n" "${GH_TOKEN-unset}"\n'
+    )
+    python.chmod(0o755)
+    environment_file = tmp_path / ".config/isaaclab-pr-lifecycle/environment"
+    environment_file.parent.mkdir(parents=True)
+    environment_file.write_text("LIFECYCLE_TEST=separate\nGH_TOKEN=discard-me\n")
+    environment_file.chmod(0o600)
+    result = subprocess.run(
+        [str(launcher), "--lifecycle"],
+        capture_output=True,
+        text=True,
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "GH_TOKEN": "discard-me"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "env=separate" in result.stdout and "token=unset" in result.stdout
+    assert f"-u {checkout}/pr_lifecycle.py --watch" in result.stdout
+    assert "--apply" not in result.stdout

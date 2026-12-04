@@ -100,6 +100,12 @@ def test_configuration_uses_nvidia_inference_models(monkeypatch, tmp_path) -> No
     )
     assert configuration.max_concurrent_model_requests == 10
 
+    monkeypatch.delenv("NVIDIA_INFERENCE_API_KEY", raising=False)
+    assert local_bot._load_configuration(require_inference=False).inference_api_key == ""
+    with pytest.raises(RuntimeError, match="NVIDIA_INFERENCE_API_KEY"):
+        local_bot._load_configuration()
+    monkeypatch.setenv("NVIDIA_INFERENCE_API_KEY", "nvidia-key")
+
     monkeypatch.setenv("NVIDIA_REVIEW_FALLBACK_MODEL", "azure/anthropic/claude-opus-5")
     with pytest.raises(ValueError, match="Only OpenAI review models are allowed"):
         local_bot._load_configuration()
@@ -240,6 +246,47 @@ def test_token_provider_rejects_a_different_github_app(monkeypatch, tmp_path) ->
 
     with pytest.raises(RuntimeError, match="does not authenticate isaaclab-review-bot"):
         provider.get_token(write=False)
+
+
+@pytest.mark.parametrize("write,grant", [(False, True), (True, True), (True, False)])
+def test_project_tokens_use_bounded_requests_and_require_the_requested_grant(monkeypatch, tmp_path, write, grant):
+    local_bot = _load_local_bot()
+    key = tmp_path / "app.pem"
+    key.write_text("fixture")
+    key.chmod(0o600)
+    monkeypatch.setattr(local_bot, "_create_app_jwt", lambda *args: "app-jwt")
+    permissions = {
+        "contents": "read",
+        "pull_requests": "write" if write else "read",
+        "organization_projects": "write" if write else "read",
+    }
+    if write:
+        permissions["issues"] = "write"
+    requests = []
+
+    def request(url, token, **kwargs):
+        requests.append((url, kwargs))
+        assert kwargs["timeout_seconds"] == 30 and kwargs["max_attempts"] == 1
+        if url.endswith("/app"):
+            return {"slug": "isaaclab-review-bot"}
+        if url.endswith("/installation"):
+            return {"id": 123}
+        if "/installation/repositories?" in url:
+            return {"repositories": [{"full_name": "isaac-sim/IsaacLab"}]}
+        returned = dict(permissions)
+        if not grant:
+            returned.pop("organization_projects")
+        return {"token": "installation-token", "permissions": returned, "expires_at": "2099-01-01T00:00:00Z"}
+
+    monkeypatch.setattr(local_bot.automated_review, "_request_json", request)
+    provider = local_bot.GitHubAppTokenProvider("isaac-sim/IsaacLab", "app", key, projects=True, timeout_seconds=30)
+    if grant:
+        assert provider.get_token(write=write) == "installation-token"
+    else:
+        with pytest.raises(RuntimeError, match="permissions"):
+            provider.get_token(write=write)
+    payload = next(options["payload"] for url, options in requests if url.endswith("/access_tokens"))
+    assert payload == {"repositories": ["IsaacLab"], "permissions": permissions}
 
 
 def test_first_poll_baselines_existing_pull_requests_without_reviewing(monkeypatch, tmp_path) -> None:
