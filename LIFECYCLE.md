@@ -15,6 +15,12 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
 
 ## Policy
 
+- Live automatic ownership coverage starts **December 1, 2026 at 00:00 Pacific**
+  (`2026-12-01T08:00:00Z`). Open, ready PRs from that date receive a shepherd
+  regardless of Priority, including the December catch-up batch. December drafts
+  become eligible when marked ready. PRs opened before that date retain paced
+  P0/P1 backlog intake. The original service launch remains in the audit history;
+  this explicit backdating does not reset allocations, deadlines, or daily budgets.
 - PRs opened after the persisted launch boundary enter automatically. Earlier
   PRs enter gradually: **five admissions and at most five assignment attempts per
   UTC day** by default. Restarts and deployments preserve both budgets.
