@@ -426,6 +426,7 @@ class ProjectGitHub(FakeGitHub):
 
     def graphql(self, query, **variables):
         if "fields(first:100)" in query:
+            assert variables.get("write") is True, "Workflow settings require the Project write grant"
             return {
                 "node": {
                     "fields": {"nodes": list(self.adapter.fields.values())},
@@ -1191,6 +1192,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     writes = []
     lose_response = True
     populated = False
+    linked = []
     workflow = {"name": "Item closed", "enabled": True}
     views = [
         {
@@ -1205,7 +1207,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
 
     def graphql(query, *, write=False, **variables):
         nonlocal created, lose_response
-        if write:
+        if write and query.lstrip().startswith("mutation"):
             writes.append(query)
         if "organization(login:" in query:
             return {
@@ -1224,6 +1226,10 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
             assert variables == {"owner": "ORG", "repository": "REPO", "title": "Isaac Lab PR Queue"}
             created = True
             raise RuntimeError("Create response lost")
+        if "linkProjectV2ToRepository" in query:
+            assert variables == {"project": "PVT_test", "repository": "REPO"}
+            linked.append({"id": "REPO"})
+            return {}
         if "updateProjectV2Field" in query:
             field = next(field for field in fields if field["id"] == variables["field"])
             field["options"] = [{"id": value.get("id", value["name"]), **value} for value in variables["options"]]
@@ -1266,15 +1272,17 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
             )
             return {}
         return {
+            "repository": {"id": "REPO"},
             "node": {
                 "id": "PVT_test",
                 "url": "https://github.com/orgs/isaac-sim/projects/42",
                 "closed": False,
                 "owner": {"login": "isaac-sim"},
                 "items": {"totalCount": int(populated)},
+                "repositories": {"nodes": linked},
                 "fields": {"nodes": fields},
                 "workflows": {"nodes": [workflow], "pageInfo": {"hasNextPage": False}},
-            }
+            },
         }
 
     monkeypatch.setattr(api, "graphql", graphql)
@@ -1287,6 +1295,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     plan = api.setup_project()
     assert plan["url"] == "https://github.com/orgs/isaac-sim/projects/42"
     assert plan["id"] == "PVT_test" and plan["activated"] is False
+    assert linked == [{"id": "REPO"}]
     assert plan["columns"] == ["Title", "Assignees", "Priority", "Status", "Deadline"]
     assert plan["priority_options"] == ["P0", "P1", "P2", "P3"]
     assert plan["view_url"] == "https://github.com/orgs/isaac-sim/projects/42/views/1"

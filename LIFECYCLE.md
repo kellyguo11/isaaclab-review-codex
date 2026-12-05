@@ -4,6 +4,8 @@
 It shares the GitHub App and inference clients. Keep its checkout, environment,
 database, and restart cycle separate from the running reviewer.
 
+The organization board is [Isaac Lab PR Queue](https://github.com/orgs/isaac-sim/projects/21).
+
 ## Policy
 
 - PRs opened after the persisted launch boundary enter automatically. Earlier
@@ -236,6 +238,11 @@ The App needs organization Projects read/write permission,
 accepted by the `isaac-sim` installation, plus the existing repository Contents
 read, Issues write, and Pull requests write permissions. The installation tokens
 remain scoped to `isaac-sim/IsaacLab`.
+Explicit `--setup-project --apply` also requests repository Contents write for
+creating the repository link, including when resuming an unlinked Project.
+The App must grant that permission during setup; normal worker tokens continue
+to request Contents read only. Workflow-settings queries use the Project write
+grant even though those queries make no changes.
 
 An organization admin can enable **Organization permissions → Projects → Read
 and write** in the [GitHub App settings](https://github.com/organizations/isaac-sim/settings/apps/isaaclab-review-bot/permissions)

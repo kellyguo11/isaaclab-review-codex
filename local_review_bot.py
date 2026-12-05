@@ -89,6 +89,7 @@ class GitHubAppTokenProvider:
         private_key_path: Path,
         *,
         projects: bool = False,
+        project_setup: bool = False,
         timeout_seconds: float | None = None,
     ):
         """Initialize the token provider.
@@ -98,6 +99,7 @@ class GitHubAppTokenProvider:
             client_id: GitHub App client ID.
             private_key_path: App private key PEM file.
             projects: Include organization Projects access for the lifecycle worker.
+            project_setup: Allow repository linking during explicit Project setup only.
             timeout_seconds: Override request timeouts without retrying uncertain mutations.
         """
         _split_repository(repository)
@@ -106,6 +108,7 @@ class GitHubAppTokenProvider:
         self._client_id = client_id
         self._private_key_path = private_key_path
         self._projects = projects
+        self._project_setup = project_setup
         self._request_options = (
             {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds, "max_attempts": 1}
         )
@@ -148,7 +151,7 @@ class GitHubAppTokenProvider:
 
         pull_request_access = "write" if write else "read"
         permissions = {
-            "contents": "read",
+            "contents": "write" if write and self._project_setup else "read",
             "pull_requests": pull_request_access,
         }
         if write:
@@ -173,7 +176,7 @@ class GitHubAppTokenProvider:
         if not token or not isinstance(permissions, dict):
             raise RuntimeError("GitHub did not return a usable installation token.")
         expected_permissions = {
-            "contents": "read",
+            "contents": "write" if write and self._project_setup else "read",
             "pull_requests": pull_request_access,
             **({"issues": "write"} if write else {}),
             **({"organization_projects": "write" if write else "read"} if self._projects else {}),

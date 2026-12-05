@@ -429,18 +429,33 @@ class GitHub:
                 )
                 self.project_id = created["createProjectV2"]["projectV2"]["id"]
         data = self.graphql(
-            """query($id:ID!) { node(id:$id) { ... on ProjectV2 {
+            """query($id:ID!,$owner:String!,$repository:String!) {
+              repository(owner:$owner,name:$repository) { id }
+              node(id:$id) { ... on ProjectV2 {
               id url closed owner { ... on Organization { login } } items(first:1) { totalCount }
+              repositories(first:100) { nodes { id } }
               fields(first:100) { nodes {
                 ... on ProjectV2Field { id name dataType }
                 ... on ProjectV2SingleSelectField { id name options { id name color description } }
               } }
             } } }""",
             id=self.project_id,
+            owner=owner,
+            repository=repository,
         )
         project = data.get("node")
         if not project or project.get("owner", {}).get("login", "").lower() != owner.lower() or project["closed"]:
             raise ValueError("Select an open Project owned by the configured organization.")
+        repository_id = data["repository"]["id"]
+        if repository_id not in {item["id"] for item in project["repositories"]["nodes"]}:
+            self.graphql(
+                """mutation($project:ID!,$repository:ID!) {
+                  linkProjectV2ToRepository(input:{projectId:$project,repositoryId:$repository}) { repository { id } }
+                }""",
+                write=True,
+                project=self.project_id,
+                repository=repository_id,
+            )
         fields = {field["name"]: field for field in project["fields"]["nodes"] if "name" in field}
         if "Deadline" in fields and fields["Deadline"].get("dataType") != "DATE":
             raise ValueError("Project needs a date field named Deadline.")
@@ -573,6 +588,7 @@ class GitHub:
                 ... on ProjectV2SingleSelectField { id name options { id name } } } }
               workflows(first:100) { nodes { name enabled } pageInfo { hasNextPage } }
             } } }""",
+            write=True,
             id=self.project_id,
         )
         node = data.get("node")
@@ -1875,7 +1891,12 @@ def main() -> None:
     )
     project_provider = (
         bot.GitHubAppTokenProvider(
-            runtime.repository, runtime.client_id, runtime.private_key_path, projects=True, timeout_seconds=30
+            runtime.repository,
+            runtime.client_id,
+            runtime.private_key_path,
+            projects=True,
+            project_setup=args.setup_project,
+            timeout_seconds=30,
         )
         if project_id or args.setup_project
         else None
