@@ -1459,21 +1459,27 @@ def choose_chauffeur(
     *,
     allow_overflow: bool = False,
 ) -> str | None:
-    """Apply capacity first, recent fair share second, current work and round robin last."""
+    """Balance open PR counts, then current effort, recent history, and round robin."""
     if pr["draft"]:
         return None
     roster = config["chauffeurs"]
     active = dict.fromkeys(roster, 0)
+    counts = dict.fromkeys(roster, 0)
+    workload = dict.fromkeys(roster, 0)
     recent = dict.fromkeys(roster, 0)
     canonical = {login.lower(): login for login in roster}
     for item in pulls:
         priority = records.get(item["number"], {}).get("priority", seed_priority(item))
-        if item["state"] != "open" or item["draft"] or not active_priority(priority, config):
+        if item["state"] != "open" or item["draft"]:
             continue
         for assignee in item["assignees"]:
             login = canonical.get(assignee["login"].lower())
             if login:
-                active[login] += effort(item, config, current_proposal(item, records.get(item["number"], {})))
+                weight = effort(item, config, current_proposal(item, records.get(item["number"], {})))
+                counts[login] += 1
+                workload[login] += weight
+                if active_priority(priority, config):
+                    active[login] += weight
     for item in history:
         login = canonical.get(item["login"].lower())
         reserved = next((pr for pr in pulls if pr["number"] == item["number"] and pr["state"] == "open"), None)
@@ -1483,10 +1489,13 @@ def choose_chauffeur(
             login
             and item.get("status") == "pending"
             and reserved
-            and active_priority(records.get(reserved["number"], {}).get("priority", seed_priority(reserved)), config)
             and login.lower() not in {value["login"].lower() for value in reserved["assignees"]}
         ):
-            active[login] += max(item["weight"], effort(reserved, config))
+            weight = max(item["weight"], effort(reserved, config))
+            counts[login] += 1
+            workload[login] += weight
+            if active_priority(records.get(reserved["number"], {}).get("priority", seed_priority(reserved)), config):
+                active[login] += weight
         if login and now - timestamp(item["at"]) < dt.timedelta(days=config["fairness_days"]):
             recent[login] += item["weight"]
     weight = effort(pr, config, current_proposal(pr, records.get(pr["number"], {})))
@@ -1498,12 +1507,18 @@ def choose_chauffeur(
         and (config.get("eligible_chauffeurs") is None or login.lower() in config["eligible_chauffeurs"])
     ]
     fitting = [login for login in eligible if active[login] + weight <= config["max_active_weight"]]
-    if not fitting and allow_overflow and eligible:
-        return min(
-            eligible, key=lambda login: (active[login], recent[login], (roster.index(login) - cursor) % len(roster))
-        )
+    if not fitting and allow_overflow:
+        fitting = eligible
     return (
-        min(fitting, key=lambda login: (recent[login], active[login], (roster.index(login) - cursor) % len(roster)))
+        min(
+            fitting,
+            key=lambda login: (
+                counts[login],
+                workload[login],
+                recent[login],
+                (roster.index(login) - cursor) % len(roster),
+            ),
+        )
         if fitting
         else None
     )
@@ -1846,10 +1861,7 @@ def reconcile(
             or pr["number"] in report_numbers
             or record.get("enrolled_at")
             or timestamp(pr["created_at"]) >= launch
-            or (
-                active_priority(record.get("priority", seed_priority(pr)), config)
-                and any(item["login"].lower() in roster for item in pr["assignees"])
-            )
+            or any(item["login"].lower() in roster for item in pr["assignees"])
         )
         if not relevant:
             continue

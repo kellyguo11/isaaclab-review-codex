@@ -458,13 +458,25 @@ def test_becoming_draft_before_assignment_cancels_pending_intent(queue, old, dra
     assert queue[1].meta("backlog-admissions:2026-11-30") is None
 
 
-def test_recent_fair_share_prevents_fast_chauffeur_receiving_everything(queue):
-    for number, login in ((90, "Alice"), (91, "Bob")):
-        reservation = queue[1].reserve(number, login, 5, NOW - dt.timedelta(days=1))
+def test_all_open_assignments_count_before_effort_or_closed_history_regardless_of_priority(queue):
+    queue[0]["max_work_priority"] = "P1"
+    for number in (90, 91, 92):
+        reservation = queue[1].reserve(number, "Bob", 5, NOW - dt.timedelta(days=1))
         queue[1].finish(reservation, "assigned")
-    api = FakeGitHub([pull(80, old=True, lines=2000, assignees=("Alice",)), pull(1), pull(2)])
-    run(api, queue)
-    assert api.assignments == [(1, "Bob"), (2, "Alice")]
+    api = FakeGitHub(
+        [
+            *(pull(number, old=True, assignees=("Alice",)) for number in (80, 81, 82)),
+            pull(83, old=True, lines=2000, assignees=("Bob",)),
+            pull(1),
+        ]
+    )
+    result = run(api, queue, full_reconciliation=False)
+    assert not result["errors"]
+    assert api.assignments == [(1, "Bob")]
+    api.pulls[1]["state"] = "closed"
+    api.pulls[2] = pull(2)
+    assert not run(api, queue, full_reconciliation=False)["errors"]
+    assert api.assignments[-1] == (2, "Bob")
 
 
 def test_legacy_assignments_consume_effort_capacity_but_closed_prs_do_not(queue):
