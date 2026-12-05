@@ -209,10 +209,10 @@ def label_names(api, number):
     return {item["name"] for item in api.pulls[number]["labels"]}
 
 
-def test_participant_cleanup_moves_coassignees_to_two_relevant_reviewers_without_repeated_requests(queue):
+def test_participant_cleanup_selects_assignee_and_one_domain_reviewer_without_repeated_requests(queue):
     queue[0]["reviewer_rules"].append(["/sensors/", ["Carol", "Dave", "Erin"]])
     queue[0]["required_core_review"]["reviewers"] = ["Alice", "Frank"]
-    api = FakeGitHub([pull(1, author="Dave", assignees=("Alice", "Bob"))])
+    api = ProjectGitHub([pull(1, author="Dave", assignees=("Alice", "Bob"))])
     api.pulls[1]["requested_reviewers"] = [
         {"login": login} for login in ("Carol", "Alice", *(f"Unrelated{i}" for i in range(11)))
     ]
@@ -222,7 +222,8 @@ def test_participant_cleanup_moves_coassignees_to_two_relevant_reviewers_without
     result = run(api, queue)
     assert not result["errors"]
     assert api.pulls[1]["assignees"] == [{"login": "Alice"}]
-    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Bob", "Carol"}
+    assert api.field_values["Dedicated reviewers"]["text"] == "Alice, Carol"
+    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Alice", "Carol"}
     assert api.pulls[1]["requested_teams"] == [{"slug": "isaac-lab-core-team"}]
     assert api.review_requests[0][1] == "POST"
     assert next(i for i, call in enumerate(api.review_requests) if call[2].endswith("assignees")) > 0
@@ -235,10 +236,18 @@ def test_participant_cleanup_moves_coassignees_to_two_relevant_reviewers_without
     api.pulls[1]["head"]["sha"] = "next-head"
     assert not run(api, queue, only_prs={1})["errors"]
     assert len(api.review_requests) == calls
-    assert set(queue[1].pull(1)["participants"]["reviewers"]) == {"Bob", "Carol"}
+    assert set(queue[1].pull(1)["participants"]["reviewers"]) == {"Alice", "Carol"}
+    api.pulls[1]["assignees"] = [{"login": "Erin"}]
+    assert not run(api, queue, only_prs={1})["errors"]
+    assert api.field_values["Dedicated reviewers"]["text"] == "Erin, Alice"
+    api.pulls[1]["draft"] = True
+    calls = len(api.review_requests)
+    assert not run(api, queue, only_prs={1})["errors"]
+    assert "Dedicated reviewers" not in api.field_values
+    assert len(api.review_requests) == calls
 
 
-def test_participant_cleanup_keeps_specialists_and_unresolved_reviewers_without_dismissing_reviews(queue):
+def test_participant_cleanup_keeps_required_specialists_and_preserves_change_requests(queue):
     queue[0]["reviewer_rules"].extend([["^camera/", ["Carol"]], ["^physics/", ["Dave"]]])
     queue[0]["required_core_review"]["reviewers"] = ["Frank", "Grace"]
     api = FakeGitHub([pull(1, assignees=("Alice", "Bob"))])
@@ -250,9 +259,20 @@ def test_participant_cleanup_keeps_specialists_and_unresolved_reviewers_without_
     ]
     assert not run(api, queue)["errors"]
     plan = queue[1].pull(1)["participants"]
-    assert plan["specialized"] and set(plan["reviewers"]) == {"Bob", "Carol", "Dave", "Eve", "Frank"}
+    assert plan["specialized"] and set(plan["reviewers"]) == {"Alice", "Carol", "Dave", "Frank"}
     assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == set(plan["reviewers"])
     assert api.reviews[1][0]["state"] == "CHANGES_REQUESTED"
+
+
+def test_author_assignee_is_replaced_by_one_of_the_dedicated_reviewers(queue):
+    api = ProjectGitHub([pull(1, author="Alice", assignees=("Alice",))])
+    assert not run(api, queue)["errors"]
+    assert api.pulls[1]["assignees"] == [{"login": "Bob"}]
+    assert api.field_values["Dedicated reviewers"]["text"] == "Bob, Carol"
+    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Bob", "Carol"}
+    calls = len(api.review_requests)
+    assert not run(api, queue)["errors"]
+    assert len(api.review_requests) == calls and api.assignments == [(1, "Bob")]
 
 
 def test_lost_review_request_response_preserves_assignees_and_retries_without_duplicate_notifications(queue):
@@ -270,7 +290,7 @@ def test_lost_review_request_response_preserves_assignees_and_retries_without_du
     api.pulls[1]["requested_reviewers"] = [{"login": "Unrelated"}]
     assert any("response lost" in error for error in run(api, queue)["errors"])
     assert api.pulls[1]["assignees"] == [{"login": "Alice"}, {"login": "Bob"}]
-    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Bob", "Carol"}
+    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Alice", "Bob"}
     calls = len(api.review_requests)
     assert not run(api, queue)["errors"]
     assert len(api.review_requests) == calls
@@ -631,6 +651,7 @@ class ProjectGitHub(FakeGitHub):
             "Created": {"id": "Created", "name": "Created", "dataType": "CREATED"},
             "PR author": {"id": "PR author", "name": "PR author", "dataType": "TEXT"},
             "Reviewers": {"id": "Reviewers", "name": "Reviewers", "dataType": "REVIEWERS"},
+            "Dedicated reviewers": {"id": "Dedicated reviewers", "name": "Dedicated reviewers", "dataType": "TEXT"},
             "Deadline": {"id": "Deadline", "name": "Deadline", "dataType": "DATE"},
             "Overdue": {
                 "id": "Overdue",
@@ -1683,7 +1704,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
                 return {}
             fields.append(
                 {
-                    "id": "DATE" if variables["name"] == "Deadline" else "AUTHOR",
+                    "id": {"Deadline": "DATE", "PR author": "AUTHOR", "Dedicated reviewers": "PAIR"}[variables["name"]],
                     "name": variables["name"],
                     "dataType": variables["type"],
                 }
@@ -1745,7 +1766,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
         "Title",
         "PR author",
         "Assignees",
-        "Reviewers",
+        "Dedicated reviewers",
         "Priority",
         "Status",
         "Deadline",
@@ -1759,7 +1780,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
         "TITLE",
         "AUTHOR",
         "ASSIGNEES",
-        "REVIEWERS",
+        "PAIR",
         "PRIORITY",
         "STATUS",
         "DATE",
@@ -1803,7 +1824,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     assert views[0]["configuration"]["visibleFields"]["nodes"] == [
         {"id": "TITLE"},
         {"id": "AUTHOR"},
-        {"id": "REVIEWERS"},
+        {"id": "PAIR"},
         {"id": "OVERDUE"},
         {"id": "CREATED"},
     ]

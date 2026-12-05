@@ -48,7 +48,8 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
 - At most three backlog assignment attempts occur per tracking pass, including
   backlog recovery retries. New PRs bypass that throttle and the daily backlog
   budget. Closed PRs consume no active workload. Authors are excluded. Multiple
-  assignees are consolidated into one shepherd, with the others moved to review.
+  assignees are consolidated into one shepherd, who is also one of the two
+  dedicated reviewers.
 - A refused or uncertain assignment does not stop other PRs. Pending intents
   remain durable until GitHub confirms the outcome or they can be cancelled.
   Only App-eligible roster members receive automatic assignments.
@@ -66,14 +67,15 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
   Prompt, vocabulary, and model changes invalidate advisory caches.
 - The PR's native **Assignees** field identifies its shepherd. The worker adds
   one assignee and preserves manual handoffs. When several people are assigned,
-  it keeps one non-author shepherd and moves the rest to reviewers. Review
-  requests must be confirmed before redundant assignees are removed. There is
+  it keeps one non-author shepherd, includes them in the review pair, and removes
+  redundant assignees. Relevant former coassignees can fill the second review slot.
+  Review requests must be confirmed before redundant assignees are removed. There is
   no separate owner or shepherd field. The policy's existing
   `chauffeurs` key names the shepherd roster.
 
 ## The board
 
-Show **Title · PR author · Assignees · Reviewers · Priority · Status · Deadline · Overdue · Created**.
+Show **Title · PR author · Assignees · Dedicated reviewers · Priority · Status · Deadline · Overdue · Created**.
 The linked PR supplies its title, URL, and assignee. The worker synchronizes the
 PR author text field from the PR author's GitHub login, independently of its shepherd.
 Group or filter by Assignees to review each shepherd's queue; sort by Deadline
@@ -146,32 +148,40 @@ are cancelled when the PR is observed in draft, then reconsidered when ready.
 
 ## Reviewers
 
-The native **Reviewers** field reflects GitHub review requests and review history
-automatically. The service normally selects two people based on the changed
-files, the ordered `reviewer_rules` ownership map, and existing review requests.
-The initial map follows the maintained Isaac Lab checkout's CODEOWNERS, with
-legacy PhysX paths included. The live repository currently has no CODEOWNERS
-file; this explicit policy is the routing authority until maintainers update it.
-Later matching rules override earlier ones. Changelog fragments do not add
-unrelated review groups. A still-qualified selected pair is preserved across
-pushes. Existing human reviews and relevant requests are preferred before lower
-review workload. Authors and bots are excluded.
+The **Dedicated reviewers** text field shows the selected human reviewers for
+active, ready PRs: normally exactly two, with the native PR assignee first. It
+replaces the native Reviewers column in saved views because that column also
+includes past review submissions. Drafts and unassigned backlog have no active
+review pair displayed. The service keeps the dedicated pair synchronized with
+GitHub's individual review requests; already-completed reviews remain complete.
 
-Former coassignees keep their review role. Reviewers with unresolved change
-requests are retained, and disjoint ownership areas can require extra specialists
-beyond two. The worker removes unrelated individual requests. Team requests
-are preserved: repository ruleset 16056339 requires two approvals overall,
-including one from `isaac-lab-core-team`, on main, develop, and release branches.
-The `required_core_review` policy selects from an approved core-reviewer pool
-to satisfy that requirement; an existing core approval already counts. Keep this
-policy current when the repository rules or team membership change. The team
-request represents a required approval group, not a third assigned person.
-Submitted reviews are never dismissed or deleted. A completed
-review counts toward the selected pair; polls and pushes do not repeatedly
-request it again. A lost response is reconciled before retrying.
-The worker uses GitHub's current `requestReviewsByLogin` API and verifies the
-result before releasing coassignees. This updates individuals while preserving
-the required team request.
+The second reviewer is chosen using changed files, the ordered `reviewer_rules`
+ownership map, and existing reviews and requests. The initial map follows the
+maintained Isaac Lab checkout's CODEOWNERS, with legacy PhysX paths included.
+The live repository currently has no CODEOWNERS file; this explicit policy is
+the routing authority until maintainers update it. Later matching rules override
+earlier ones. Changelog fragments do not add unrelated review groups. A qualified
+pair is preserved across pushes. Authors and bots are excluded. If an existing
+assignee is the author, the worker replaces that assignment with an eligible
+member of the review pair before removing the author.
+
+The pair itself must cover the changed ownership areas and the required core
+review group. Extra people are selected only when those requirements cannot be
+met by the pair. Former coassignees and people who previously requested changes
+are not automatically added as extra dedicated reviewers. Their submitted reviews,
+unresolved change requests, and approval gates remain intact.
+
+The worker removes unrelated individual requests. Team requests are preserved:
+repository ruleset 16056339 requires two approvals overall, including one from
+`isaac-lab-core-team`, on main, develop, and release branches. The
+`required_core_review` policy selects from an approved core-reviewer pool.
+Keep this policy current when repository rules or team membership change. The
+team request represents a required approval group, not a third assigned person.
+Submitted reviews are never dismissed or deleted. A completed review counts
+toward the selected pair; polls and pushes do not repeatedly request it again.
+A lost response is reconciled before retrying. The worker uses GitHub's current
+`requestReviewsByLogin` API and verifies the result before releasing redundant
+assignees. This updates individuals while preserving the required team request.
 
 Unassigned backlog does not receive new review requests before active intake;
 existing requests may be trimmed. Existing assigned PRs and newly admitted work
@@ -405,18 +415,18 @@ For a manually created Project, the required fields are:
 | --- | --- |
 | Created | GitHub's native Created field; the PR's opening date |
 | PR author | Text; synchronized from the PR author's GitHub login |
-| Reviewers | GitHub's native Reviewers field; maintained by GitHub |
+| Dedicated reviewers | Selected review pair, including the PR assignee; review history stays on the PR |
 | Deadline | Date |
 | Priority | Single select: P0, P1, P2, P3 |
 | Overdue | Single select: Overdue (red); blank when on time or resolved |
 | Status | Single select: Unassigned, Draft, Requested change, CI failure, Pending reviews, CI running, Merge conflict, Checking, Merge blocked, Blocked, Ready to merge, Merged, Closed |
 
-Setup saves a **PR queue** table view showing Title, PR author, Assignees, Reviewers,
+Setup saves a **PR queue** table view showing Title, PR author, Assignees, Dedicated reviewers,
 Priority, Status, Deadline, Overdue, and Created, filtered to `is:open`.
 It reuses the first view on an empty board; on populated
 boards it creates or updates its named view. It also creates or updates the
 **Overdue**, **No drafts**, **This week**, and **Drafts** views and adds PR author,
-Reviewers, Overdue, and Created to other
+Dedicated reviewers, Overdue, and Created to other
 saved views. It preserves their layouts and filters while excluding merged PRs.
 The worker never edits milestones. A database is
 bound to its repository and first live Project; changing Project requires an

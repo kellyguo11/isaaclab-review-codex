@@ -280,7 +280,7 @@ def project_plan(repository: str) -> dict:
             "Title",
             "PR author",
             "Assignees",
-            "Reviewers",
+            "Dedicated reviewers",
             "Priority",
             "Status",
             "Deadline",
@@ -296,7 +296,7 @@ def project_plan(repository: str) -> dict:
 def participant_plan(
     pr: dict, files: list[str], reviews: list[dict], config: dict, workload: dict, previous: dict | None = None
 ) -> dict:
-    """Separate shepherding from review and cover the changed ownership areas."""
+    """Include the shepherd in a dedicated review pair covering the changed areas."""
     author = pr["user"]["login"].lower()
     groups = set()
     for path in files:
@@ -348,25 +348,10 @@ def participant_plan(
     )
     moved = list(dict.fromkeys([*(previous or {}).get("moved_assignees", []), *assigned]))
     moved = [login for login in moved if login != shepherd and login.lower() != author]
-    reviewers = list(moved)
-    reviewers.extend(
-        login
-        for login, state in latest.items()
-        if state == "CHANGES_REQUESTED"
-        and login.lower() != author
-        and login != shepherd
-        and login not in reviewers
-        and not login.lower().endswith(("[bot]", "-bot"))
-    )
-    candidates.discard(shepherd)
-    approved = {login for login, state in latest.items() if state == "APPROVED" and login.lower() != author}
-    uncovered = [group for group in groups if not group.intersection(set(reviewers) | approved)]
-    if any(group == {shepherd} for group in uncovered):
-        candidates.add(shepherd)
+    reviewers = [shepherd] if shepherd else []
+    uncovered = [group for group in groups if not group.intersection(reviewers)]
     if len(candidates | set(reviewers)) < 2:
-        candidates.update(
-            login for login in config["reviewer_rules"][0][1] if login.lower() != author and login != shepherd
-        )
+        candidates.update(login for login in config["reviewer_rules"][0][1] if login.lower() != author)
     while candidates - set(reviewers) and (len(reviewers) < 2 or uncovered):
         login = min(
             candidates - set(reviewers),
@@ -376,6 +361,7 @@ def participant_plan(
                 latest.get(value) != "APPROVED",
                 value not in reviewed,
                 value.lower() not in requested,
+                value not in moved,
                 -sum(value in group for group in domain_groups),
                 workload.get(value.lower(), 0),
                 value.lower(),
@@ -396,6 +382,7 @@ def participant_key(pr: dict, config: dict, record: dict) -> str:
     return hashlib.sha256(
         json.dumps(
             [
+                "shepherd-reviewer-pair-v1",
                 pr["head"]["sha"],
                 pr.get("base", {}).get("ref"),
                 sorted(item["login"].lower() for item in pr["assignees"]),
@@ -693,8 +680,19 @@ class GitHub:
             record["review_files_head"] = current["head"]["sha"]
         reviews = self.listing(f"{self.root}/pulls/{current['number']}/reviews")
         plan = participant_plan(current, record["review_files"], reviews, config, workload, record.get("participants"))
+        if current["assignees"] and plan["shepherd"] is None:
+            eligible = self.eligible_chauffeurs()
+            owner = next((login for login in plan["reviewers"] if login.lower() in eligible), None)
+            if owner is None:
+                raise ValueError("No eligible non-author reviewer can replace the existing assignee.")
+            self.assign(current["number"], owner)
+            current = self.pull(current["number"])
+            if current["head"]["sha"] != pr["head"]["sha"]:
+                raise RuntimeError("PR changed during assignee replacement; cleanup deferred.")
+            pr["assignees"] = current["assignees"]
+            plan = participant_plan(current, record["review_files"], reviews, config, workload, plan)
         if plan["uncovered_areas"]:
-            raise ValueError("No independent reviewer covers every changed ownership area.")
+            raise ValueError("The dedicated reviewers do not cover every changed ownership area.")
         record["participants"] = plan
         save()
         requested = {item["login"] for item in current["requested_reviewers"]}
@@ -837,8 +835,9 @@ class GitHub:
         fields = {field["name"]: field for field in project["fields"]["nodes"] if "name" in field}
         if "Deadline" in fields and fields["Deadline"].get("dataType") != "DATE":
             raise ValueError("Project needs a date field named Deadline.")
-        if "PR author" in fields and fields["PR author"].get("dataType") != "TEXT":
-            raise ValueError("Project needs a text field named PR author.")
+        for name in ("PR author", "Dedicated reviewers"):
+            if name in fields and fields[name].get("dataType") != "TEXT":
+                raise ValueError(f"Project needs a text field named {name}.")
         status = fields.get("Status", {})
         if "options" not in status:
             raise ValueError("Project needs a single-select field named Status.")
@@ -865,7 +864,7 @@ class GitHub:
                 field=status["id"],
                 options=options,
             )
-        for name, type_ in (("Deadline", "DATE"), ("PR author", "TEXT")):
+        for name, type_ in (("Deadline", "DATE"), ("PR author", "TEXT"), ("Dedicated reviewers", "TEXT")):
             if name not in fields:
                 self.graphql(
                     """mutation($project:ID!,$name:String!,$type:ProjectV2CustomFieldType!) {
@@ -993,17 +992,17 @@ class GitHub:
                 for field in candidate.get("configuration", {}).get("visibleFields", {}).get("nodes", [])
                 if "id" in field
             ]
-            columns = list(current or visible)
+            columns = [field for field in (current or visible) if field != self.fields["Reviewers"]["id"]]
             if self.fields["PR author"]["id"] not in columns:
                 position = columns.index(self.fields["Title"]["id"]) + 1 if self.fields["Title"]["id"] in columns else 0
                 columns.insert(position, self.fields["PR author"]["id"])
-            if self.fields["Reviewers"]["id"] not in columns:
+            if self.fields["Dedicated reviewers"]["id"] not in columns:
                 position = (
                     columns.index(self.fields["Assignees"]["id"]) + 1
                     if self.fields["Assignees"]["id"] in columns
                     else columns.index(self.fields["PR author"]["id"]) + 1
                 )
-                columns.insert(position, self.fields["Reviewers"]["id"])
+                columns.insert(position, self.fields["Dedicated reviewers"]["id"])
             if self.fields["Overdue"]["id"] not in columns:
                 columns.append(self.fields["Overdue"]["id"])
             if self.fields["Created"]["id"] not in columns:
@@ -1090,6 +1089,8 @@ class GitHub:
             raise ValueError("Project needs a date field named Deadline.")
         if self.fields.get("Reviewers", {}).get("dataType") != "REVIEWERS":
             raise ValueError("Project needs GitHub's native Reviewers field.")
+        if self.fields.get("Dedicated reviewers", {}).get("dataType") != "TEXT":
+            raise ValueError("Project needs a text field named Dedicated reviewers.")
         if self.fields.get("PR author", {}).get("dataType") != "TEXT":
             raise ValueError("Project needs a text field named PR author.")
         if self.fields.get("Created", {}).get("dataType") != "CREATED":
@@ -1191,6 +1192,16 @@ class GitHub:
             "PR author": {"text": pr["user"]["login"]},
             "Deadline": {"date": deadline(pr, record).date().isoformat()},
         }
+        participants = record.get("participants", {})
+        dedicated = (
+            participants.get("reviewers", [])
+            if pr["state"] == "open"
+            and not pr["draft"]
+            and participants.get("shepherd") in {person["login"] for person in pr["assignees"]}
+            and record.get("participants_key") == participant_key(pr, config, record)
+            else []
+        )
+        values["Dedicated reviewers"] = {"text": ", ".join(dedicated)} if dedicated else None
         overdue = record.get("overdue") and pr["state"] == "open"
         values["Overdue"] = (
             {
@@ -1226,7 +1237,7 @@ class GitHub:
             field = self.fields[name]["id"]
             existing = current.get(field, {})
             if value is None:
-                if existing.get("optionId") is not None:
+                if any(existing.get(key) is not None for key in ("optionId", "text", "date")):
                     self.graphql(
                         """mutation($project:ID!,$item:ID!,$field:ID!) {
                           clearProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field}) { projectV2Item { id } }
@@ -2269,6 +2280,8 @@ def reconcile(
         try:
             plan = api.participants(pr, record, config, workload, save=lambda: store.save(pr["number"], record))
             participant_updates.append({"number": pr["number"], **plan})
+            if project_ready and record.get("item_id"):
+                api.project(pr, record, config)
         except (RuntimeError, ValueError) as error:
             record["participants_retry_at"] = (now + dt.timedelta(minutes=5)).isoformat()
             participant_updates.append({"number": pr["number"], "error": str(error)})
