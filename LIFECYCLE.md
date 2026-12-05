@@ -14,7 +14,7 @@ and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3).
   PRs enter gradually: **two admissions and at most two assignment attempts per
   UTC day** by default. Restarts and deployments preserve both budgets.
 - Existing backlog is also added to the Project as a tracking inventory, at
-  most ten new rows per full pass, with already-assigned PRs shown first. This
+  most four new rows per full pass, with already-assigned PRs shown first. This
   does not assign people, enroll active work, or start deadlines. It lets
   maintainers prioritize directly in the board before admitting work.
 - New, unassigned PRs use a **10-second assignment poll**. Assignment runs before

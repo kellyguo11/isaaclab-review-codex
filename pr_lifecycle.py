@@ -1318,7 +1318,7 @@ def reconcile(
     inventory_candidates = {
         pr["number"]
         for pr in sorted(waiting_inventory, key=lambda pr: (not bool(pr["assignees"]), pr["created_at"], pr["number"]))[
-            :10
+            :4
         ]
     }
     workflow_pulls = [

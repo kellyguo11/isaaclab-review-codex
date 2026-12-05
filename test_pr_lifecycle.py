@@ -586,12 +586,13 @@ def test_backlog_inventory_can_be_prioritized_without_bulk_assignment_or_deadlin
     assert not api.projects
     result = run(api, queue)
     assert not result["errors"]
-    assert len(api.projects) == 10
+    assert len(api.projects) == 4
     assert not api.assignments
     assert not queue[1].meta("backlog-admissions:2026-11-30")
     assert all(not queue[1].pull(number).get("enrolled_at") for number in api.projects)
     assert all(item["deadline_at"] is None for item in api.projects.values())
-    run(api, queue)
+    for _ in range(3):
+        run(api, queue)
     assert len(api.projects) == 15
     api.projects[1]["priority"] = "P1"
     result = run(api, queue)
