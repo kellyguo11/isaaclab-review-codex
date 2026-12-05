@@ -118,7 +118,7 @@ def project_plan(repository: str) -> dict:
     return {
         "title": "Isaac Lab PR Queue",
         "repository": repository,
-        "columns": ["Title", "Assignees", "Reviewers", "Priority", "Status", "Deadline", "Overdue"],
+        "columns": ["Title", "Author", "Assignees", "Reviewers", "Priority", "Status", "Deadline", "Overdue"],
         "priority_options": list(PRIORITIES),
         "status_options": list(STATUSES),
         "deadline_field": {"name": "Deadline", "type": "DATE"},
@@ -655,6 +655,8 @@ class GitHub:
         fields = {field["name"]: field for field in project["fields"]["nodes"] if "name" in field}
         if "Deadline" in fields and fields["Deadline"].get("dataType") != "DATE":
             raise ValueError("Project needs a date field named Deadline.")
+        if "Author" in fields and fields["Author"].get("dataType") != "TEXT":
+            raise ValueError("Project needs a text field named Author.")
         status = fields.get("Status", {})
         if "options" not in status:
             raise ValueError("Project needs a single-select field named Status.")
@@ -681,14 +683,19 @@ class GitHub:
                 field=status["id"],
                 options=options,
             )
-        if "Deadline" not in fields:
-            self.graphql(
-                """mutation($project:ID!) {
-                  createProjectV2Field(input:{projectId:$project,name:"Deadline",dataType:DATE}) { projectV2Field { ... on ProjectV2Field { id } } }
-                }""",
-                write=True,
-                project=self.project_id,
-            )
+        for name, type_ in (("Deadline", "DATE"), ("Author", "TEXT")):
+            if name not in fields:
+                self.graphql(
+                    """mutation($project:ID!,$name:String!,$type:ProjectV2CustomFieldType!) {
+                      createProjectV2Field(input:{projectId:$project,name:$name,dataType:$type}) {
+                        projectV2Field { ... on ProjectV2Field { id } }
+                      }
+                    }""",
+                    write=True,
+                    project=self.project_id,
+                    name=name,
+                    type=type_,
+                )
         for name, required in (("Priority", PRIORITIES), ("Overdue", ("Overdue",))):
             field = fields.get(name)
             if field is not None and "options" not in field:
@@ -741,7 +748,7 @@ class GitHub:
         named = [view for view in views if view["name"] == "PR queue"]
         if len(named) > 1:
             raise ValueError("Multiple PR queue views exist; rename duplicate views before setup.")
-        fallback = next((candidate for candidate in views if candidate["name"] != "Overdue"), None)
+        fallback = next((candidate for candidate in views if candidate["name"] not in {"Overdue", "No drafts"}), None)
         view = named[0] if named else fallback if not project["items"]["totalCount"] else None
         visible = [self.fields[name]["id"] for name in plan["columns"]]
         if view is None:
@@ -754,37 +761,43 @@ class GitHub:
                 project=self.project_id,
                 fields=visible,
             )["createProjectV2View"]["projectV2View"]
-        elif (
-            view["name"] != "PR queue"
-            or view["layout"] != "TABLE_LAYOUT"
-            or view["filter"]
+        if (
+            view.get("name") != "PR queue"
+            or view.get("layout") != "TABLE_LAYOUT"
+            or view.get("filter") != "is:open"
             or [field.get("id") for field in view["configuration"]["visibleFields"]["nodes"]] != visible
         ):
             self.graphql(
-                """mutation($view:ID!,$fields:[ID!]!) {
-                  updateProjectV2View(input:{viewId:$view,name:"PR queue",layout:TABLE_LAYOUT,filter:"",
+                """mutation($view:ID!,$fields:[ID!]!,$filter:String!) {
+                  updateProjectV2View(input:{viewId:$view,name:"PR queue",layout:TABLE_LAYOUT,filter:$filter,
                     configuration:{visibleFieldIds:$fields}}) { projectV2View { id } }
                 }""",
                 write=True,
                 view=view["id"],
                 fields=visible,
+                filter="is:open",
             )
-        overdue_views = [candidate for candidate in views if candidate["name"] == "Overdue"]
-        if len(overdue_views) > 1:
-            raise ValueError("Multiple Overdue views exist; rename duplicate views before setup.")
-        if overdue_views:
-            overdue_view = overdue_views[0]
-        else:
-            overdue_view = self.graphql(
-                """mutation($project:ID!,$fields:[ID!]!) {
-                  createProjectV2View(input:{projectId:$project,name:"Overdue",layout:TABLE_LAYOUT,
-                    configuration:{visibleFieldIds:$fields}}) { projectV2View { id number } }
-                }""",
-                write=True,
-                project=self.project_id,
-                fields=visible,
-            )["createProjectV2View"]["projectV2View"]
-            views.append(overdue_view)
+        managed_views = {}
+        filters = {"Overdue": "is:open overdue:Overdue", "No drafts": "is:open -is:draft"}
+        for name in filters:
+            matches = [candidate for candidate in views if candidate["name"] == name]
+            if len(matches) > 1:
+                raise ValueError(f"Multiple {name} views exist; rename duplicate views before setup.")
+            if matches:
+                managed_views[name] = matches[0]
+            else:
+                candidate = self.graphql(
+                    """mutation($project:ID!,$name:String!,$fields:[ID!]!) {
+                      createProjectV2View(input:{projectId:$project,name:$name,layout:TABLE_LAYOUT,
+                        configuration:{visibleFieldIds:$fields}}) { projectV2View { id name number filter } }
+                    }""",
+                    write=True,
+                    project=self.project_id,
+                    name=name,
+                    fields=visible,
+                )["createProjectV2View"]["projectV2View"]
+                views.append(candidate)
+                managed_views[name] = candidate
         for candidate in views:
             if candidate["id"] == view["id"]:
                 continue
@@ -794,16 +807,21 @@ class GitHub:
                 if "id" in field
             ]
             columns = list(current or visible)
+            if self.fields["Author"]["id"] not in columns:
+                position = columns.index(self.fields["Title"]["id"]) + 1 if self.fields["Title"]["id"] in columns else 0
+                columns.insert(position, self.fields["Author"]["id"])
             if self.fields["Reviewers"]["id"] not in columns:
                 position = (
                     columns.index(self.fields["Assignees"]["id"]) + 1
                     if self.fields["Assignees"]["id"] in columns
-                    else 1
+                    else columns.index(self.fields["Author"]["id"]) + 1
                 )
                 columns.insert(position, self.fields["Reviewers"]["id"])
             if self.fields["Overdue"]["id"] not in columns:
                 columns.append(self.fields["Overdue"]["id"])
-            filter_ = "is:open overdue:Overdue" if candidate["id"] == overdue_view["id"] else candidate["filter"]
+            filter_ = filters.get(candidate["name"], candidate.get("filter") or "")
+            if "is:open" not in filter_.split() and "-is:merged" not in filter_.split():
+                filter_ = f"{filter_} -is:merged".strip()
             if columns != current or filter_ != candidate.get("filter"):
                 self.graphql(
                     """mutation($view:ID!,$fields:[ID!]!,$filter:String!) {
@@ -820,7 +838,8 @@ class GitHub:
             "id": self.project_id,
             "url": project["url"],
             "view_url": f"{project['url']}/views/{view['number']}",
-            "overdue_view_url": f"{project['url']}/views/{overdue_view['number']}",
+            "overdue_view_url": f"{project['url']}/views/{managed_views['Overdue']['number']}",
+            "no_drafts_view_url": f"{project['url']}/views/{managed_views['No drafts']['number']}",
             "required_actions": [f"Turn off Project workflow: {name}" for name in self.enabled_workflows],
             "activated": False,
         }
@@ -847,6 +866,8 @@ class GitHub:
             raise ValueError("Project needs a date field named Deadline.")
         if self.fields.get("Reviewers", {}).get("dataType") != "REVIEWERS":
             raise ValueError("Project needs GitHub's native Reviewers field.")
+        if self.fields.get("Author", {}).get("dataType") != "TEXT":
+            raise ValueError("Project needs a text field named Author.")
         available = {item["name"] for item in self.fields.get("Status", {}).get("options", [])}
         if not set(STATUSES) <= available:
             raise ValueError(f"Project Status needs options {STATUSES}.")
@@ -873,6 +894,7 @@ class GitHub:
                 """query($ids:[ID!]!) { nodes(ids:$ids) { ... on ProjectV2Item {
                   id isArchived fieldValues(first:100) { nodes {
                     ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2Field { id } } }
+                    ... on ProjectV2ItemFieldTextValue { text field { ... on ProjectV2Field { id } } }
                     ... on ProjectV2ItemFieldSingleSelectValue { optionId field { ... on ProjectV2SingleSelectField { id } } }
                   } }
                 } } }""",
@@ -920,6 +942,7 @@ class GitHub:
                 """query($id:ID!) { node(id:$id) { ... on ProjectV2Item {
               isArchived fieldValues(first:100) { nodes {
                 ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2Field { id } } }
+                ... on ProjectV2ItemFieldTextValue { text field { ... on ProjectV2Field { id } } }
                 ... on ProjectV2ItemFieldSingleSelectValue { optionId field { ... on ProjectV2SingleSelectField { id } } }
               } }
             } } }""",
@@ -938,7 +961,10 @@ class GitHub:
                 item=item_id,
             )
         current = {value["field"]["id"]: value for value in item["fieldValues"]["nodes"] if "field" in value}
-        values = {"Deadline": {"date": deadline(pr, record).date().isoformat()}}
+        values = {
+            "Author": {"text": pr["user"]["login"]},
+            "Deadline": {"date": deadline(pr, record).date().isoformat()},
+        }
         overdue = record.get("overdue") and pr["state"] == "open"
         values["Overdue"] = (
             {
@@ -985,8 +1011,10 @@ class GitHub:
                         field=field,
                     )
                 continue
-            if existing.get("date") == value.get("date") and existing.get("optionId") == value.get(
-                "singleSelectOptionId"
+            if (
+                existing.get("date") == value.get("date")
+                and existing.get("text") == value.get("text")
+                and existing.get("optionId") == value.get("singleSelectOptionId")
             ):
                 continue
             self.graphql(

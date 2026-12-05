@@ -6,7 +6,8 @@ database, and restart cycle separate from the running reviewer.
 
 The organization board is [Isaac Lab PR Queue](https://github.com/orgs/isaac-sim/projects/21).
 Saved views include [High priority](https://github.com/orgs/isaac-sim/projects/21/views/2)
-and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3).
+and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3), plus **No drafts**.
+The main queue shows open PRs; merged and closed PRs disappear automatically.
 
 ## Policy
 
@@ -65,13 +66,20 @@ and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3).
 
 ## The board
 
-Show **Title · Assignees · Reviewers · Priority · Status · Deadline · Overdue**. The linked PR supplies its
-title, URL, and assignee. Group or filter by Assignees to review each shepherd's
+Show **Title · Author · Assignees · Reviewers · Priority · Status · Deadline · Overdue**.
+The linked PR supplies its title, URL, and assignee. The worker synchronizes the
+Author text field from the PR author's GitHub login, independently of its shepherd.
+Group or filter by Assignees to review each shepherd's
 queue; sort by Deadline to find the next merge-or-close decisions. A red **Overdue**
 flag beside Deadline highlights missed deadlines in every saved view, while
 Status continues to show the review or CI stage. The saved **Overdue** view uses
 `is:open overdue:Overdue` to collect these PRs. Passive backlog can be overdue;
 the flag does not enroll it or trigger bulk assignment.
+
+The **PR queue** view uses `is:open`. The **No drafts** view uses
+`is:open -is:draft`; marking a PR ready for review brings it into that view
+automatically. Other saved views also exclude merged PRs. Completed rows remain
+in the Project's underlying history and private queue state.
 
 ## Reviewers
 
@@ -151,10 +159,10 @@ Project item retains its saved priority.
 Preview reads the current field when a Project is configured; without a connected
 Project it uses confirmed intake labels and saved priorities.
 
-Filter the board with `priority:P0,P1` to focus on high-priority work, optionally
-adding `-status:Merged,Closed`, and save the view. GitHub supports
+Filter the board with `is:open priority:P0,P1` to focus on high-priority work,
+optionally adding `-is:draft`, and save the view. GitHub supports
 [comma-separated values for one field](https://docs.github.com/en/issues/planning-and-tracking-with-projects/customizing-views-in-your-project/filtering-projects).
-Keep an unfiltered view available for ownership, lower-priority work, and deadlines.
+Keep the main queue available for ownership, lower-priority work, and deadlines.
 
 ## Status
 
@@ -332,17 +340,20 @@ For a manually created Project, the required fields are:
 
 | Field | Type/options |
 | --- | --- |
+| Author | Text; synchronized from the PR author's GitHub login |
 | Reviewers | GitHub's native Reviewers field; maintained by GitHub |
 | Deadline | Date |
 | Priority | Single select: P0, P1, P2, P3 |
 | Overdue | Single select: Overdue (red); blank when on time or resolved |
 | Status | Single select: Unassigned, Draft, Requested change, CI failure, Pending reviews, CI running, Merge conflict, Checking, Merge blocked, Blocked, Ready to merge, Merged, Closed |
 
-Setup saves a **PR queue** table view showing Title, Assignees, Reviewers, Priority,
-Status, Deadline, and Overdue. It reuses the first view on an empty board; on populated
+Setup saves a **PR queue** table view showing Title, Author, Assignees, Reviewers,
+Priority, Status, Deadline, and Overdue, filtered to `is:open`.
+It reuses the first view on an empty board; on populated
 boards it creates or updates its named view. It also creates or updates the
-**Overdue** view and adds Reviewers and Overdue to other saved views while preserving
-their filters and layouts. The worker never edits milestones. A database is
+**Overdue** and **No drafts** views and adds Author, Reviewers, and Overdue to other
+saved views. It preserves their layouts and filters while excluding merged PRs.
+The worker never edits milestones. A database is
 bound to its repository and first live Project; changing Project requires an
 explicit item migration rather than reusing stale item IDs.
 

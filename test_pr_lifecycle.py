@@ -534,6 +534,7 @@ class ProjectGitHub(FakeGitHub):
         self.field_values = {}
         self.adapter = lifecycle.GitHub("isaac-sim/IsaacLab", None, "PVT_test")
         self.adapter.fields = {
+            "Author": {"id": "Author", "name": "Author", "dataType": "TEXT"},
             "Reviewers": {"id": "Reviewers", "name": "Reviewers", "dataType": "REVIEWERS"},
             "Deadline": {"id": "Deadline", "name": "Deadline", "dataType": "DATE"},
             "Overdue": {
@@ -607,7 +608,13 @@ class ProjectGitHub(FakeGitHub):
             value = variables["value"]
             self.field_values[variables["field"]] = {
                 "field": {"id": variables["field"]},
-                **({"date": value["date"]} if "date" in value else {"optionId": value["singleSelectOptionId"]}),
+                **(
+                    {"text": value["text"]}
+                    if "text" in value
+                    else {"date": value["date"]}
+                    if "date" in value
+                    else {"optionId": value["singleSelectOptionId"]}
+                ),
             }
         return {}
 
@@ -668,6 +675,7 @@ def test_overdue_flag_preserves_stage_and_deadline_and_clears_on_resolution(queu
 
 def test_project_status_follows_reviews_and_ci_without_a_push_and_preserves_manual_block(queue):
     api = ProjectGitHub([pull(1, assignees=("Alice",))])
+    api.field_values["Author"] = {"field": {"id": "Author"}, "text": "incorrect-author"}
     state = queue[1]
     stages = [
         ({}, "Pending reviews"),
@@ -686,6 +694,7 @@ def test_project_status_follows_reviews_and_ci_without_a_push_and_preserves_manu
         assert not result["errors"]
         assert api.status == expected
         assert result["items"][0]["status"] == expected
+        assert api.field_values["Author"]["text"] == "contributor"
     api.status = "Blocked"  # A shepherd records an external dependency.
     api.pulls[1]["workflow"] = stages[4][0]
     run(api, queue, now=NOW + dt.timedelta(minutes=10))
@@ -1172,6 +1181,7 @@ def test_project_has_one_fixed_deadline_across_policy_changes_and_reopening(queu
     record["enrolled_at"] = NOW.isoformat()
     api.project(pr, record, queue[0])
     assert api.field_values == {
+        "Author": {"field": {"id": "Author"}, "text": "contributor"},
         "Deadline": {"field": {"id": "Deadline"}, "date": "2026-12-07"},
         "Priority": {"field": {"id": "Priority"}, "optionId": "P1"},
     }
@@ -1381,6 +1391,7 @@ def test_project_refresh_batches_unchanged_items_including_removed_items(queue, 
                     "fieldValues": {
                         "nodes": [
                             {"field": {"id": "Status"}, "optionId": "Unassigned"},
+                            {"field": {"id": "Author"}, "text": "contributor"},
                             {"field": {"id": "Deadline"}, "date": "2026-12-07"},
                             {"field": {"id": "Priority"}, "optionId": "P2"},
                         ]
@@ -1460,7 +1471,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
             field["options"] = [{"id": value.get("id", value["name"]), **value} for value in variables["options"]]
             return {}
         if "createProjectV2Field" in query:
-            if "name" in variables:
+            if "options" in variables:
                 fields.append(
                     {
                         "id": variables["name"].upper(),
@@ -1469,8 +1480,14 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
                     }
                 )
                 return {}
-            fields.append({"id": "DATE", "name": "Deadline", "dataType": "DATE"})
-            if lose_response:
+            fields.append(
+                {
+                    "id": "DATE" if variables["name"] == "Deadline" else "AUTHOR",
+                    "name": variables["name"],
+                    "dataType": variables["type"],
+                }
+            )
+            if variables["name"] == "Deadline" and lose_response:
                 lose_response = False
                 raise RuntimeError("Field response lost")
             return {}
@@ -1481,7 +1498,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
             views.append(
                 {
                     "id": f"VIEW_{number}",
-                    "name": "Overdue" if 'name:"Overdue"' in query else "PR queue",
+                    "name": variables.get("name", "PR queue"),
                     "number": number,
                     "layout": "TABLE_LAYOUT",
                     "filter": "",
@@ -1523,12 +1540,13 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     assert plan["url"] == "https://github.com/orgs/isaac-sim/projects/42"
     assert plan["id"] == "PVT_test" and plan["activated"] is False
     assert linked == [{"id": "REPO"}]
-    assert plan["columns"] == ["Title", "Assignees", "Reviewers", "Priority", "Status", "Deadline", "Overdue"]
+    assert plan["columns"] == ["Title", "Author", "Assignees", "Reviewers", "Priority", "Status", "Deadline", "Overdue"]
     assert plan["priority_options"] == ["P0", "P1", "P2", "P3"]
     assert plan["view_url"] == "https://github.com/orgs/isaac-sim/projects/42/views/1"
     assert plan["required_actions"] == ["Turn off Project workflow: Item closed"]
     assert [field["id"] for field in views[0]["configuration"]["visibleFields"]["nodes"]] == [
         "TITLE",
+        "AUTHOR",
         "ASSIGNEES",
         "REVIEWERS",
         "PRIORITY",
@@ -1539,7 +1557,10 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     overdue = next(field for field in fields if field["name"] == "Overdue")
     assert overdue["options"] == [{"id": "Overdue", "name": "Overdue", "color": "RED", "description": ""}]
     assert views[1]["filter"] == "is:open overdue:Overdue"
+    assert views[0]["filter"] == "is:open"
+    assert views[2]["name"] == "No drafts" and views[2]["filter"] == "is:open -is:draft"
     assert plan["overdue_view_url"].endswith("/views/2")
+    assert plan["no_drafts_view_url"].endswith("/views/3")
     writes.clear()
     api.setup_project()
     assert not writes
@@ -1562,13 +1583,14 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     views[0]["filter"] = "priority:P0"
     views[0]["configuration"]["visibleFields"]["nodes"] = [{"id": "TITLE"}]
     view = api.setup_project()
-    assert views[0]["name"] == "Human view" and views[0]["filter"] == "priority:P0"
+    assert views[0]["name"] == "Human view" and views[0]["filter"] == "priority:P0 -is:merged"
     assert views[0]["configuration"]["visibleFields"]["nodes"] == [
         {"id": "TITLE"},
+        {"id": "AUTHOR"},
         {"id": "REVIEWERS"},
         {"id": "OVERDUE"},
     ]
-    assert view["view_url"].endswith("/views/3")
+    assert view["view_url"].endswith("/views/4")
     writes.clear()
     api.setup_project()
     assert not writes
