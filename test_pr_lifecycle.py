@@ -188,6 +188,7 @@ def queue(tmp_path):
     config = json.loads(Path(__file__).with_name("lifecycle.json").read_text())
     config["chauffeurs"] = ["Alice", "Bob"]
     config["auto_enroll_backlog"] = False
+    config["backlog_prs_per_day"] = 2
     config["max_backlog_assignments_per_poll"] = 100
     config["max_work_priority"] = "P3"
     config["reviewer_rules"] = [["^", ["Alice", "Bob", "Carol", "Dave"]]]

@@ -16,7 +16,7 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
 ## Policy
 
 - PRs opened after the persisted launch boundary enter automatically. Earlier
-  PRs enter gradually: **two admissions and at most two assignment attempts per
+  PRs enter gradually: **five admissions and at most five assignment attempts per
   UTC day** by default. Restarts and deployments preserve both budgets.
 - Existing backlog is also added to the Project as a tracking inventory, at
   most four new rows per full pass, with already-assigned PRs shown first. This
