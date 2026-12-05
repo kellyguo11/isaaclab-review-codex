@@ -12,7 +12,7 @@ database, and restart cycle separate from the running reviewer.
 - New, unassigned PRs use a **10-second assignment poll**. Assignment runs before
   backlog size scans, classification, or Project updates. It does not wait for
   inference or an available effort slot. Prefer someone within effort capacity;
-  if everyone is full, choose the least-loaded eligible chauffeur and report
+  if everyone is full, choose the least-loaded eligible shepherd and report
   `capacity_overflow`. Never assign the author or replace a manual assignee.
   GitHub outages, permission failures, or a roster with no eligible non-author
   can prevent assignment; these remain visible errors or warnings and are retried.
@@ -22,7 +22,7 @@ database, and restart cycle separate from the running reviewer.
   set `backlog_prs_per_day` to `0` to pause all further backlog intake and
   automatic backlog assignment attempts. Existing enrolled items remain tracked.
 - There is **no PR-count cap**. Backlog effort capacity is six points per
-  chauffeur by default, including open legacy assignments. Human effort labels
+  shepherd by default, including open legacy assignments. Human effort labels
   override size estimates. Recent size-weighted allocation over 14 days breaks
   fairness ties before current workload and round robin.
 - At most three backlog assignment attempts occur per tracking pass, including
@@ -32,18 +32,69 @@ database, and restart cycle separate from the running reviewer.
 - A refused or uncertain assignment does not stop other PRs. Pending intents
   remain durable until GitHub confirms the outcome or they can be cancelled.
   Only App-eligible roster members receive automatic assignments.
-- Seven-day deadlines start at opening for new PRs and enrollment for backlog
-  PRs. Pushes, handoffs, reopening, and deployment do not reset them. `Opened`
-  preserves original age. Release milestones remain entirely human-controlled.
+- One seven-day **Deadline** starts at opening for new PRs and enrollment for
+  backlog PRs. It is saved with the enrollment: pushes, stage changes, handoffs,
+  reopening, deployment, and later policy changes do not reset it. Changing
+  `overdue_days` affects future admissions only. Older state without a saved
+  deadline receives its enrollment-based deadline on its first tracking pass.
+  Original creation and enrollment times stay in private state, without extra
+  Project date fields. Release milestones remain entirely human-controlled.
 - The model proposes classification, priority, effort, and disposition. It cannot
   select people, confirm priority, close, approve, merge, or execute PR content.
   Confirm priority through exactly one `priority:P0` through `priority:P3` label.
-  These labels drive the Project's Priority field; edits to that field are
-  reconciled back to the labels. `priority:proposed:*` remains advisory.
+  Priority stays in labels; it does not need another Project field.
+  `priority:proposed:*` remains advisory.
   Backend-independent work may receive `backend:agnostic`; uncertain impact uses
   `backend:needs-triage`. Prompt, vocabulary, and model changes invalidate advisory caches.
-- Standard Project statuses track Queued, Reviewing, Done, and Closed, including
-  reopening and unassignment. Additional human workflow statuses are preserved.
+- The PR's native **Assignees** field identifies its shepherd. The worker adds
+  one assignee, preserves manual handoffs, and warns if humans assign several
+  people. There is no separate owner or shepherd field. The policy's existing
+  `chauffeurs` key names the shepherd roster.
+
+## The board
+
+Show just **Title · Assignees · Status · Deadline**. The linked PR supplies its
+title, URL, and assignee. Group or filter by Assignees to review each shepherd's
+queue; sort by Deadline to find the next merge-or-close decisions. The `overdue`
+label highlights missed deadlines without replacing the current stage.
+
+One Status field reports the actionable gate:
+
+| Status | Meaning / shepherd action |
+| --- | --- |
+| Merged / Closed | GitHub records the final disposition. |
+| Unassigned | No owner yet; assignment will retry. |
+| Draft | The author needs to make the PR ready. |
+| Checking | Current-head facts are missing, stale, or GitHub is recalculating mergeability. |
+| Merge conflict | Arrange conflict resolution with the author. |
+| Requested change | A qualifying review requests changes; follow up with the author. |
+| CI failure | Checks report failure or error; arrange a fix or rerun. |
+| Pending reviews | Obtain the required reviews and approvals. |
+| CI running | Approvals are satisfied; checks are still pending. |
+| Ready to merge | GitHub reports approved reviews and a clean merge gate. |
+| Merge blocked | Approvals and checks are done; another GitHub merge gate remains. |
+| Blocked | A shepherd has recorded an external dependency or manual hold. |
+
+Reviews, CI, and mergeability are refreshed every full tracking pass, normally
+once a minute, including when the PR's head and `updated_at` have not changed.
+Workflow facts and existing Project items are read in batches of 50; unchanged
+tracked items need no individual Project request or field write.
+The worker uses GitHub's effective review decision and the current head's check
+rollup. For assigned PRs ready for review, conflicts take precedence over requested
+changes, then CI failures, missing reviews, pending checks, and remaining merge
+gates. Missing current-head data yields Checking. Remaining details stay on the
+linked PR. Unknown/stale head data never promotes a PR to Ready to merge.
+
+For an external dependency, set Status to **Blocked**. A manual hold survives
+polls and restarts; change Status to another option to release it. Automatic
+Merge blocked states clear when GitHub's gate clears. Closing or merging always
+wins over a hold. Other statuses are maintained automatically. Project edits to
+Deadline are restored from the saved deadline; normal workflow does not extend it.
+
+Deadline is the target for a human merge-or-close decision. Reaching it adds
+`overdue`; it does not grant approval, merge, or close a PR. The shepherd requests
+reviewers, collects approvals, follows up on the author and CI, and makes sure
+the final decision happens by that date. GitHub rulesets remain the merge authority.
 
 ## Hosting
 
@@ -130,24 +181,59 @@ database. Use an explicit bounded evaluation budget when choosing another databa
 
 ## Project access and preflight
 
-Create or select the organization's Project V2 and set its `PVT_...` node ID in
-`PR_LIFECYCLE_PROJECT_ID`. The App needs organization Projects read/write permission,
+The App needs organization Projects read/write permission,
 accepted by the `isaac-sim` installation, plus the existing repository Contents
 read, Issues write, and Pull requests write permissions. The installation tokens
 remain scoped to `isaac-sim/IsaacLab`.
 
-Required fields:
+An organization admin can enable **Organization permissions → Projects → Read
+and write** in the [GitHub App settings](https://github.com/organizations/isaac-sim/settings/apps/isaaclab-review-bot/permissions)
+and approve the change in the [installation settings](https://github.com/organizations/isaac-sim/settings/installations).
+Updating only the App declaration is insufficient: the installation must accept
+the new grant. Existing reviewer operation does not need this Project grant.
+
+Preview the schema without credentials or starting the queue:
+
+```bash
+uv run python pr_lifecycle.py --setup-project
+```
+
+After the grant is accepted, create or resume setup:
+
+```bash
+./launch_review_bot.sh --lifecycle --setup-project --apply
+```
+
+This creates **Isaac Lab PR Queue**, linked to `isaac-sim/IsaacLab`, or resumes an
+open organization Project with that exact title. It prints the actual **url**
+and **id**, plus a **view_url** for its four-column table; put the `PVT_...` ID
+in the private environment as `PR_LIFECYCLE_PROJECT_ID`. It creates the Status options and Deadline field
+without enrolling, assigning, labeling, or commenting on any PR. Repeating setup
+recovers partial creation and preserves options on an existing populated board.
+If multiple same-title boards exist, set the intended Project ID explicitly.
+Once created, find the board in [the organization's Projects](https://github.com/orgs/isaac-sim/projects)
+or follow the printed URL. No board exists merely because the worker is checked out.
+
+For a manually created Project, the required fields are:
 
 | Field | Type/options |
 | --- | --- |
-| Opened, Enrolled, Due date | Date |
-| Priority, Proposed priority | Single select: P0, P1, P2, P3 |
-| Status | Single select: Queued, Reviewing, Done, Closed |
+| Deadline | Date |
+| Status | Single select: Unassigned, Draft, Requested change, CI failure, Pending reviews, CI running, Merge conflict, Checking, Merge blocked, Blocked, Ready to merge, Merged, Closed |
 
-Show Assignees, Labels, and Milestone, with views for queued, overdue, confirmed
-priority, and chauffeur. The worker never edits milestones. A database is bound to
-its repository and first live Project; changing Project requires an explicit item
+Setup saves a **PR queue** table view showing only Title, Assignees, Status, and
+Deadline. It reuses the first view on an empty board; on populated boards it
+creates or updates its named view and preserves other views. The worker never
+edits milestones. A database is bound to its repository and first live Project;
+changing Project requires an explicit item
 migration rather than reusing stale item IDs.
+
+Before activation, open the Project's **Workflows** menu and turn off enabled
+built-in workflows listed in setup's `required_actions`. GitHub enables
+[closed/merged → Done workflows by default](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-built-in-automations).
+This worker owns both paced admission and Status updates. Preflight and live
+startup refuse enabled Project workflows; later checks flag them if re-enabled.
+Setup leaves existing workflows intact and reports the required UI changes.
 
 ```bash
 ./launch_review_bot.sh --lifecycle --preflight --no-llm \
@@ -219,7 +305,7 @@ sets dates, and advances the bounded backlog batch. If inference is enabled,
 the advisory brief follows asynchronously. Restarting reuses the same boundary,
 budgets, enrollment dates, and allocation history.
 
-The process assigns a chauffeur, not two reviewers. The chauffeur obtains the
+The process assigns one shepherd. The shepherd obtains the
 qualifying approvals and follows up on tests and author changes. GitHub rulesets
 enforce approvals and CI. The worker never merges, approves, closes for age, or
 selects a release milestone.
@@ -240,7 +326,7 @@ Health exits nonzero for a missing, failed, or stale reconciliation; the default
 age limit is five minutes. Connect it to the host's monitor, including an external
 host-down check. A functioning process alone is insufficient. Review queued and
 overdue work regularly; reminders, author follow-up, approval collection, and
-explicit dispositions remain the chauffeur's responsibility.
+explicit dispositions remain the shepherd's responsibility.
 
 Back up daily and before upgrades, then retain a copy off-host:
 

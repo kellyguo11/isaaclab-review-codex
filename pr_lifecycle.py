@@ -33,6 +33,21 @@ BRIEF_MARKER = "<!-- isaaclab-lifecycle-brief -->"
 TYPES = ("bug", "feature", "docs", "refactor", "test", "maintenance", "performance", "needs-triage")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 DISPOSITIONS = ("advance", "needs-author", "defer", "close")
+STATUSES = (
+    "Unassigned",
+    "Draft",
+    "Requested change",
+    "CI failure",
+    "Pending reviews",
+    "CI running",
+    "Merge conflict",
+    "Checking",
+    "Merge blocked",
+    "Blocked",
+    "Ready to merge",
+    "Merged",
+    "Closed",
+)
 GITHUB_REQUEST_OPTIONS = {"timeout_seconds": 30, "max_attempts": 1}
 
 
@@ -46,6 +61,53 @@ def timestamp(value: str) -> dt.datetime:
     if parsed.tzinfo is None:
         raise ValueError("Timestamps must include a timezone.")
     return parsed.astimezone(UTC)
+
+
+def deadline(record: dict, config: dict) -> dt.datetime:
+    """Freeze the resolution deadline on enrollment, including migration of older records."""
+    if not record.get("deadline_at"):
+        record["deadline_at"] = (
+            timestamp(record["enrolled_at"]) + dt.timedelta(days=config["overdue_days"])
+        ).isoformat()
+    return timestamp(record["deadline_at"])
+
+
+def workflow_status(pr: dict, facts: dict) -> str:
+    """Select the first actionable gate using GitHub's effective review and merge decisions."""
+    if pr["state"] != "open":
+        return "Merged" if pr.get("merged_at") else "Closed"
+    if not pr["assignees"]:
+        return "Unassigned"
+    if pr["draft"] or facts.get("draft"):
+        return "Draft"
+    if facts.get("head") != pr["head"]["sha"]:
+        return "Checking"
+    if facts.get("mergeable") == "CONFLICTING" or facts.get("merge_state") == "DIRTY":
+        return "Merge conflict"
+    if facts.get("review_decision") == "CHANGES_REQUESTED":
+        return "Requested change"
+    if facts.get("checks") in {"FAILURE", "ERROR"}:
+        return "CI failure"
+    if facts.get("review_decision") != "APPROVED":
+        return "Pending reviews"
+    if facts.get("checks") in {"PENDING", "EXPECTED"}:
+        return "CI running"
+    if facts.get("mergeable") == "UNKNOWN" or facts.get("merge_state") in {None, "UNKNOWN"}:
+        return "Checking"
+    if facts["merge_state"] == "CLEAN":
+        return "Ready to merge"
+    return "Merge blocked"
+
+
+def project_plan(repository: str) -> dict:
+    """Describe board setup independently of credentials or queue activation."""
+    return {
+        "title": "Isaac Lab PR Queue",
+        "repository": repository,
+        "columns": ["Title", "Assignees", "Status", "Deadline"],
+        "status_options": list(STATUSES),
+        "deadline_field": {"name": "Deadline", "type": "DATE"},
+    }
 
 
 class Store:
@@ -148,6 +210,8 @@ class GitHub:
         self.assignees: set[str] = set()
         self.assignees_checked = 0.0
         self.project_fields_checked = 0.0
+        self.project_items: dict[str, dict | None] = {}
+        self.enabled_workflows: list[str] = []
 
     def request(self, path: str, method: str = "GET", payload: dict | None = None) -> Any:
         return review._github_json(
@@ -164,10 +228,11 @@ class GitHub:
             self.assignees_checked = time.monotonic()
         return self.assignees
 
-    def graphql(self, query: str, *, write: bool = False, **variables: Any) -> dict:
+    def graphql(self, query: str, *, write: bool = False, use_project_token: bool = True, **variables: Any) -> dict:
+        provider = self.project_provider if use_project_token else self.provider
         response = review._request_json(
             "https://api.github.com/graphql",
-            self.project_provider.get_token(write=write),
+            provider.get_token(write=write),
             method="POST",
             payload={"query": query, "variables": variables},
             **GITHUB_REQUEST_OPTIONS,
@@ -181,6 +246,38 @@ class GitHub:
 
     def pull(self, number: int) -> dict:
         return self.request(f"{self.root}/pulls/{number}")
+
+    def workflow_facts(self, pulls: list[dict]) -> dict[int, dict]:
+        """Fetch current-head review and CI gates in batches without organization Project access."""
+        facts = {}
+        numbers = {pr["node_id"]: pr["number"] for pr in pulls}
+        ids = list(numbers)
+        for offset in range(0, len(ids), 50):
+            data = self.graphql(
+                """query($ids:[ID!]!) { nodes(ids:$ids) { ... on PullRequest {
+                  id isDraft reviewDecision mergeStateStatus mergeable headRefOid
+                  commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
+                } } }""",
+                use_project_token=False,
+                ids=ids[offset : offset + 50],
+            )
+            for node in data["nodes"]:
+                if not node:
+                    continue
+                commits = node["commits"]["nodes"]
+                commit = commits[0]["commit"] if commits else {}
+                # A moving head or incomplete response must never promote stale green checks.
+                if commit.get("oid") != node["headRefOid"]:
+                    continue
+                facts[numbers[node["id"]]] = {
+                    "head": node["headRefOid"],
+                    "draft": node["isDraft"],
+                    "review_decision": node["reviewDecision"],
+                    "merge_state": node["mergeStateStatus"],
+                    "mergeable": node["mergeable"],
+                    "checks": (commit.get("statusCheckRollup") or {}).get("state"),
+                }
+        return facts
 
     def files(self, number: int) -> list[dict]:
         return self.listing(f"{self.root}/pulls/{number}/files")
@@ -270,34 +367,206 @@ class GitHub:
         else:
             self.request(f"{self.root}/issues/{pr['number']}/comments", "POST", {"body": body})
 
-    def check_project(self, *, force: bool = False) -> None:
+    def setup_project(self) -> dict:
+        """Create or resume the named organization board without enrolling or assigning PRs."""
+        plan = project_plan(self.repository)
+        owner, repository = self.repository.split("/")
+        if not self.project_id:
+            matches = []
+            after = None
+            while True:
+                data = self.graphql(
+                    """query($owner:String!,$repository:String!,$after:String) {
+                      organization(login:$owner) { id projectsV2(first:100,after:$after) {
+                        nodes { id title closed } pageInfo { hasNextPage endCursor }
+                      } }
+                      repository(owner:$owner,name:$repository) { id }
+                    }""",
+                    owner=owner,
+                    repository=repository,
+                    after=after,
+                )
+                organization = data.get("organization")
+                if not organization or not data.get("repository"):
+                    raise ValueError("The App cannot access the organization or repository for Project setup.")
+                projects = organization["projectsV2"]
+                matches.extend(
+                    item for item in projects["nodes"] if item["title"] == plan["title"] and not item["closed"]
+                )
+                if not projects["pageInfo"]["hasNextPage"]:
+                    break
+                after = projects["pageInfo"]["endCursor"]
+            if len(matches) > 1:
+                raise ValueError("Multiple PR Queue projects exist; set PR_LIFECYCLE_PROJECT_ID explicitly.")
+            if matches:
+                self.project_id = matches[0]["id"]
+            else:
+                created = self.graphql(
+                    """mutation($owner:ID!,$repository:ID!,$title:String!) {
+                      createProjectV2(input:{ownerId:$owner,repositoryId:$repository,title:$title}) { projectV2 { id } }
+                    }""",
+                    write=True,
+                    owner=organization["id"],
+                    repository=data["repository"]["id"],
+                    title=plan["title"],
+                )
+                self.project_id = created["createProjectV2"]["projectV2"]["id"]
+        data = self.graphql(
+            """query($id:ID!) { node(id:$id) { ... on ProjectV2 {
+              id url closed owner { ... on Organization { login } } items(first:1) { totalCount }
+              fields(first:100) { nodes {
+                ... on ProjectV2Field { id name dataType }
+                ... on ProjectV2SingleSelectField { id name options { id name color description } }
+              } }
+            } } }""",
+            id=self.project_id,
+        )
+        project = data.get("node")
+        if not project or project.get("owner", {}).get("login", "").lower() != owner.lower() or project["closed"]:
+            raise ValueError("Select an open Project owned by the configured organization.")
+        fields = {field["name"]: field for field in project["fields"]["nodes"] if "name" in field}
+        if "Deadline" in fields and fields["Deadline"].get("dataType") != "DATE":
+            raise ValueError("Project needs a date field named Deadline.")
+        status = fields.get("Status", {})
+        if "options" not in status:
+            raise ValueError("Project needs a single-select field named Status.")
+        existing = {option["name"] for option in status["options"]}
+        if not set(STATUSES) <= existing:
+            # Preserve existing values on populated boards; an empty board can discard stock options.
+            options = list(status["options"]) if project["items"]["totalCount"] else []
+            names = {option["name"] for option in options}
+            for name in STATUSES:
+                if name not in names:
+                    color = (
+                        "RED"
+                        if name in {"CI failure", "Merge conflict"}
+                        else "GREEN"
+                        if name in {"Ready to merge", "Merged"}
+                        else "GRAY"
+                    )
+                    options.append({"name": name, "color": color, "description": ""})
+            self.graphql(
+                """mutation($field:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]!) {
+                  updateProjectV2Field(input:{fieldId:$field,singleSelectOptions:$options}) { projectV2Field { ... on ProjectV2SingleSelectField { id } } }
+                }""",
+                write=True,
+                field=status["id"],
+                options=options,
+            )
+        if "Deadline" not in fields:
+            self.graphql(
+                """mutation($project:ID!) {
+                  createProjectV2Field(input:{projectId:$project,name:"Deadline",dataType:DATE}) { projectV2Field { ... on ProjectV2Field { id } } }
+                }""",
+                write=True,
+                project=self.project_id,
+            )
+        self.check_project(force=True, check_workflows=False)
+        views = []
+        after = None
+        while True:
+            data = self.graphql(
+                """query($id:ID!,$after:String) { node(id:$id) { ... on ProjectV2 {
+                  views(first:100,after:$after) { nodes { id name number layout filter
+                    configuration { visibleFields(first:100) { nodes {
+                      ... on ProjectV2Field { id } ... on ProjectV2SingleSelectField { id }
+                      ... on ProjectV2IterationField { id }
+                    } } }
+                  } pageInfo { hasNextPage endCursor } }
+                } } }""",
+                id=self.project_id,
+                after=after,
+            )["node"]["views"]
+            views.extend(data["nodes"])
+            if not data["pageInfo"]["hasNextPage"]:
+                break
+            after = data["pageInfo"]["endCursor"]
+        named = [view for view in views if view["name"] == "PR queue"]
+        if len(named) > 1:
+            raise ValueError("Multiple PR queue views exist; rename duplicate views before setup.")
+        view = named[0] if named else views[0] if views and not project["items"]["totalCount"] else None
+        visible = [self.fields[name]["id"] for name in plan["columns"]]
+        if view is None:
+            view = self.graphql(
+                """mutation($project:ID!,$fields:[ID!]!) {
+                  createProjectV2View(input:{projectId:$project,name:"PR queue",layout:TABLE_LAYOUT,
+                    configuration:{visibleFieldIds:$fields}}) { projectV2View { id number } }
+                }""",
+                write=True,
+                project=self.project_id,
+                fields=visible,
+            )["createProjectV2View"]["projectV2View"]
+        elif (
+            view["name"] != "PR queue"
+            or view["layout"] != "TABLE_LAYOUT"
+            or view["filter"]
+            or [field.get("id") for field in view["configuration"]["visibleFields"]["nodes"]] != visible
+        ):
+            self.graphql(
+                """mutation($view:ID!,$fields:[ID!]!) {
+                  updateProjectV2View(input:{viewId:$view,name:"PR queue",layout:TABLE_LAYOUT,filter:"",
+                    configuration:{visibleFieldIds:$fields}}) { projectV2View { id } }
+                }""",
+                write=True,
+                view=view["id"],
+                fields=visible,
+            )
+        return {
+            **plan,
+            "id": self.project_id,
+            "url": project["url"],
+            "view_url": f"{project['url']}/views/{view['number']}",
+            "required_actions": [f"Turn off Project workflow: {name}" for name in self.enabled_workflows],
+            "activated": False,
+        }
+
+    def check_project(self, *, force: bool = False, check_workflows: bool = True) -> None:
         if not force and self.project_fields_checked and time.monotonic() - self.project_fields_checked < 3600:
             return
         if not self.project_id:
             raise ValueError("Set PR_LIFECYCLE_PROJECT_ID to the organization Project's PVT_... node ID.")
         data = self.graphql(
-            """query($id:ID!) { node(id:$id) { ... on ProjectV2 { fields(first:100) {
-          nodes { ... on ProjectV2Field { id name dataType }
-                  ... on ProjectV2SingleSelectField { id name options { id name } } }
-        } } } }""",
+            """query($id:ID!) { node(id:$id) { ... on ProjectV2 {
+              fields(first:100) { nodes { ... on ProjectV2Field { id name dataType }
+                ... on ProjectV2SingleSelectField { id name options { id name } } } }
+              workflows(first:100) { nodes { name enabled } pageInfo { hasNextPage } }
+            } } }""",
             id=self.project_id,
         )
         node = data.get("node")
         if not isinstance(node, dict) or not isinstance(node.get("fields"), dict):
             raise ValueError("Project is unavailable to this App installation.")
         self.fields = {item["name"]: item for item in node["fields"]["nodes"] if "name" in item}
-        for name in ("Opened", "Enrolled", "Due date"):
-            if self.fields.get(name, {}).get("dataType") != "DATE":
-                raise ValueError(f"Project needs a date field named {name}.")
-        for name, options in (
-            ("Priority", PRIORITIES),
-            ("Proposed priority", PRIORITIES),
-            ("Status", ("Queued", "Reviewing", "Done", "Closed")),
-        ):
-            available = {item["name"] for item in self.fields.get(name, {}).get("options", [])}
-            if not set(options) <= available:
-                raise ValueError(f"Project {name} needs options {options}.")
-        self.project_fields_checked = time.monotonic()
+        if self.fields.get("Deadline", {}).get("dataType") != "DATE":
+            raise ValueError("Project needs a date field named Deadline.")
+        available = {item["name"] for item in self.fields.get("Status", {}).get("options", [])}
+        if not set(STATUSES) <= available:
+            raise ValueError(f"Project Status needs options {STATUSES}.")
+        workflows = node["workflows"]
+        self.enabled_workflows = [item["name"] for item in workflows["nodes"] if item["enabled"]]
+        if check_workflows and (self.enabled_workflows or workflows["pageInfo"]["hasNextPage"]):
+            raise ValueError(
+                f"Turn off Project workflows before activation; this worker owns admission and Status: {self.enabled_workflows}"
+            )
+        self.project_fields_checked = time.monotonic() if check_workflows else 0.0
+
+    def refresh_project_items(self, records: list[dict]) -> None:
+        """Batch current board values so an unchanged queue needs no request per PR."""
+        self.project_items.clear()
+        ids = list({record["item_id"] for record in records if record.get("item_id")})
+        for offset in range(0, len(ids), 50):
+            batch = ids[offset : offset + 50]
+            data = self.graphql(
+                """query($ids:[ID!]!) { nodes(ids:$ids) { ... on ProjectV2Item {
+                  id isArchived fieldValues(first:100) { nodes {
+                    ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2Field { id } } }
+                    ... on ProjectV2ItemFieldSingleSelectValue { optionId field { ... on ProjectV2SingleSelectField { id } } }
+                  } }
+                } } }""",
+                ids=batch,
+            )
+            for id_, item in zip(batch, data["nodes"], strict=True):
+                self.project_items[id_] = item
 
     def project(self, pr: dict, record: dict, config: dict) -> None:
         if not record.get("item_id"):
@@ -311,16 +580,18 @@ class GitHub:
             )
             record["item_id"] = result["addProjectV2ItemById"]["item"]["id"]
         item_id = record["item_id"]
-        data = self.graphql(
-            """query($id:ID!) { node(id:$id) { ... on ProjectV2Item {
-          isArchived fieldValues(first:100) { nodes {
-            ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2Field { id } } }
-            ... on ProjectV2ItemFieldSingleSelectValue { optionId field { ... on ProjectV2SingleSelectField { id } } }
-          } }
-        } } }""",
-            id=item_id,
-        )
-        item = data["node"]
+        if item_id in self.project_items:
+            item = self.project_items[item_id]
+        else:
+            item = self.graphql(
+                """query($id:ID!) { node(id:$id) { ... on ProjectV2Item {
+              isArchived fieldValues(first:100) { nodes {
+                ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2Field { id } } }
+                ... on ProjectV2ItemFieldSingleSelectValue { optionId field { ... on ProjectV2SingleSelectField { id } } }
+              } }
+            } } }""",
+                id=item_id,
+            )["node"]
         if item is None:
             record.pop("item_id", None)
             raise RuntimeError("Project item was removed; it will be re-added next poll.")
@@ -334,40 +605,16 @@ class GitHub:
                 item=item_id,
             )
         current = {value["field"]["id"]: value for value in item["fieldValues"]["nodes"] if "field" in value}
-        enrolled = timestamp(record["enrolled_at"])
-        values = {
-            "Opened": {"date": timestamp(pr["created_at"]).date().isoformat()},
-            "Enrolled": {"date": enrolled.date().isoformat()},
-            "Due date": {"date": (enrolled + dt.timedelta(days=config["overdue_days"])).date().isoformat()},
-        }
-        labels = {item["name"] for item in pr["labels"]}
-        for field, prefix in (("Priority", "priority:"), ("Proposed priority", "priority:proposed:")):
-            names = [name for name in PRIORITIES if prefix + name in labels]
-            if len(names) > 1:
-                raise ValueError(f"PR #{pr['number']} has conflicting {field} labels.")
-            if names:
-                values[field] = {
-                    "singleSelectOptionId": next(
-                        option["id"] for option in self.fields[field]["options"] if option["name"] == names[0]
-                    )
-                }
-            elif self.fields[field]["id"] in current:
-                self.graphql(
-                    """mutation($project:ID!,$item:ID!,$field:ID!) {
-                  clearProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field}) { projectV2Item { id } }
-                }""",
-                    write=True,
-                    project=self.project_id,
-                    item=item_id,
-                    field=self.fields[field]["id"],
-                )
+        values = {"Deadline": {"date": deadline(record, config).date().isoformat()}}
         status = self.fields["Status"]
         old_status = current.get(status["id"], {}).get("optionId")
         options = {option["name"]: option["id"] for option in status["options"]}
-        if pr["state"] != "open":
-            values["Status"] = {"singleSelectOptionId": options["Done" if pr.get("merged_at") else "Closed"]}
-        elif old_status is None or old_status in {options[name] for name in ("Queued", "Reviewing", "Done", "Closed")}:
-            values["Status"] = {"singleSelectOptionId": options["Reviewing" if pr["assignees"] else "Queued"]}
+        # Automatic gates use Merge blocked, keeping manual holds unambiguous after any crash.
+        record["manual_blocked"] = old_status == options["Blocked"] and pr["state"] == "open"
+        desired = workflow_status(pr, record.get("workflow", {}))
+        if record["manual_blocked"]:
+            desired = "Blocked"
+        values["Status"] = {"singleSelectOptionId": options[desired]}
         for name, value in values.items():
             field = self.fields[name]["id"]
             existing = current.get(field, {})
@@ -385,6 +632,7 @@ class GitHub:
                 field=field,
                 value=value,
             )
+        record["status"] = desired
 
 
 def proposal_schema(config: dict) -> dict:
@@ -715,6 +963,7 @@ def assign_new_pulls(
             pr.update(api.pull(number))
             if apply and not record.get("enrolled_at") and pr["state"] == "open":
                 record.update(enrolled_at=pr["created_at"], is_backlog=False)
+                deadline(record, config)
                 store.enroll(number, record, now)
             if apply and pr["state"] == "open" and not pr["assignees"]:
                 pr.update(api.pull(number))
@@ -794,13 +1043,13 @@ def brief(proposal: dict, context: dict) -> str:
 
     evidence = ", ".join(plain(item) for item in proposal["evidence"])
     return (
-        f"{BRIEF_MARKER}\n**Triage proposal — chauffeur confirmation required**\n\n"
+        f"{BRIEF_MARKER}\n**Triage proposal — shepherd confirmation required**\n\n"
         f"{prose(proposal['summary'])}\n\n"
         f"Proposed priority: **{proposal['priority']}** · Effort: **{proposal['effort']}** · "
         f"Disposition: **{proposal['disposition']}** · Confidence: **{proposal['confidence']:.0%}**\n\n"
         f"{prose(proposal['rationale'])}\n\nEvidence: {evidence}\n\n"
         f"Revision: `{context['head']}`. Context limited: {context['context_limited']}. "
-        "This is triage, not a code-review approval. Release milestones remain the chauffeur's decision."
+        "This is triage, not a code-review approval. Release milestones remain the shepherd's decision."
     )
 
 
@@ -932,6 +1181,29 @@ def reconcile(
             key=queue_order,
         )[: max(0, backlog_limit_today - backlog_admissions)]
     }
+    workflow_pulls = [
+        pr
+        for pr in pulls
+        if (not only_prs or pr["number"] in only_prs)
+        and (
+            records[pr["number"]].get("enrolled_at")
+            or timestamp(pr["created_at"]) >= launch
+            or pr["number"] in backlog_candidates
+        )
+    ]
+    try:
+        facts = api.workflow_facts(workflow_pulls)
+    except (RuntimeError, ValueError) as error:
+        facts = {}
+        summary["errors"].append(f"Review/CI status unavailable: {error}")
+    for pr in workflow_pulls:
+        records[pr["number"]]["workflow"] = facts.get(pr["number"], {})
+    if apply and project_ready:
+        try:
+            api.refresh_project_items([records[pr["number"]] for pr in workflow_pulls])
+        except (RuntimeError, ValueError) as error:
+            project_ready = False
+            summary["errors"].append(f"Project status unavailable: {error}")
     # Only current workload and this pass's admitted/report candidates need size requests.
     roster = {login.lower() for login in config["chauffeurs"]}
     for index, pr in enumerate(pulls):
@@ -1030,6 +1302,7 @@ def reconcile(
         try:
             current = api.pull(number)
             if current["state"] != "open" and apply:
+                deadline(record, config)
                 labels = {item["name"] for item in current["labels"]}
                 api.set_labels(current, set(), labels & {"overdue", "lifecycle:queued"})
                 if project_ready:
@@ -1060,12 +1333,11 @@ def reconcile(
         if admitted and not was_enrolled:
             record["enrolled_at"] = pr["created_at"] if new else now.isoformat()
             record["is_backlog"] = not new
+            deadline(record, config)
             if not new:
                 backlog_admissions += 1
             if apply:
                 store.enroll(number, record, now)
-        if record.get("closed"):
-            record.pop("project_signature", None)
         record["closed"] = False
         result = {"number": number, "enrolled": admitted, "chauffeur": None}
         result.update(new_decisions.get(number, {}))
@@ -1089,7 +1361,9 @@ def reconcile(
             record["observed_updated_at"] = pr["updated_at"]
             confirmed = [priority for priority in PRIORITIES if f"priority:{priority}" in labels]
             if len(confirmed) > 1:
-                raise ValueError("Conflicting confirmed priority labels require a maintainer decision.")
+                summary["warnings"].append(
+                    f"#{number}: conflicting confirmed priority labels require a maintainer decision"
+                )
             if record.get("files_head") != pr["head"]["sha"]:
                 record["paths"] = [item["filename"] for item in api.files(number)]
                 record["files_head"] = pr["head"]["sha"]
@@ -1225,33 +1499,25 @@ def reconcile(
                 additions.add("lifecycle:queued")
             if pr["assignees"]:
                 removals.update(labels & {"lifecycle:queued"})
-            overdue = now > timestamp(record["enrolled_at"]) + dt.timedelta(days=config["overdue_days"])
+            overdue = now > deadline(record, config)
             if overdue:
                 additions.add("overdue")
             else:
                 removals.update(labels & {"overdue"})
             result["overdue"] = overdue
+            result["deadline"] = record["deadline_at"]
+            result["assignees"] = [item["login"] for item in pr["assignees"]]
+            result["status"] = workflow_status(pr, record.get("workflow", {}))
+            if len(pr["assignees"]) > 1:
+                summary["warnings"].append(f"#{number} has multiple manual assignees; choose one accountable shepherd")
             result["proposed_labels"] = sorted(additions)
             if apply:
                 api.set_labels(pr, additions - labels, removals)
                 pr["labels"] = [{"name": name} for name in (labels | additions) - removals]
-                # Reconcile external Project edits hourly; routine unchanged polls do no Project writes.
-                signature = hashlib.sha256(
-                    json.dumps(
-                        {
-                            "labels": sorted((labels | additions) - removals),
-                            "assignees": pr["assignees"],
-                            "enrolled": record["enrolled_at"],
-                        },
-                        sort_keys=True,
-                    ).encode()
-                ).hexdigest()
-                if project_ready and (
-                    signature != record.get("project_signature")
-                    or now.timestamp() - record.get("project_checked", 0) >= 3600
-                ):
+                # Read manual holds every tracking pass; the adapter writes changed values only.
+                if project_ready:
                     api.project(pr, record, config)
-                    record.update(project_signature=signature, project_checked=now.timestamp())
+                    result["status"] = record.get("status", result["status"])
                 if proposal and record.get("brief") and record.get("published_hash") != record.get("context_hash"):
                     if current_proposal(api.pull(number), record):
                         api.brief(pr, record["brief"])
@@ -1263,6 +1529,7 @@ def reconcile(
                 cached = dict(record)
                 if not was_enrolled:
                     cached.pop("enrolled_at", None)
+                    cached.pop("deadline_at", None)
                 store.save(number, cached)
         except (RuntimeError, ValueError) as error:
             if apply and admitted:
@@ -1418,6 +1685,9 @@ def main() -> None:
     )
     mode.add_argument("--healthcheck", action="store_true", help="check the report without credentials or network")
     mode.add_argument("--backup-state", type=Path, metavar="DESTINATION", help="back up state without credentials")
+    mode.add_argument(
+        "--setup-project", action="store_true", help="plan board setup; add --apply to create/configure it"
+    )
     parser.add_argument("--apply", action="store_true", help="enable GitHub writes; otherwise preview only")
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("lifecycle.json"))
     parser.add_argument(
@@ -1464,8 +1734,11 @@ def main() -> None:
         validate_config(config)
     except ValueError as error:
         parser.error(str(error))
+    if args.setup_project and not args.apply:
+        print(json.dumps({**project_plan(config["repository"]), "apply": False, "activated": False}, indent=2))
+        return
     bot._reject_personal_github_credentials()
-    runtime = bot._load_configuration(require_inference=not args.no_llm)
+    runtime = bot._load_configuration(require_inference=not (args.no_llm or args.setup_project or args.preflight))
     if config["repository"] != runtime.repository:
         parser.error("configuration repository differs from the App's locked repository")
     project_id = os.environ.get("PR_LIFECYCLE_PROJECT_ID")
@@ -1476,10 +1749,13 @@ def main() -> None:
         bot.GitHubAppTokenProvider(
             runtime.repository, runtime.client_id, runtime.private_key_path, projects=True, timeout_seconds=30
         )
-        if project_id
+        if project_id or args.setup_project
         else None
     )
     api = GitHub(runtime.repository, provider, project_id, project_provider=project_provider)
+    if args.setup_project:
+        print(json.dumps(api.setup_project(), indent=2))
+        return
     if args.preflight:
         result = preflight(api, config)
         print(json.dumps(result, indent=2))

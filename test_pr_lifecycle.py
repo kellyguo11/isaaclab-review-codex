@@ -65,6 +65,9 @@ class FakeGitHub:
     def check_project(self):
         pass
 
+    def refresh_project_items(self, records):
+        pass
+
     def open_pulls(self):
         return [copy.deepcopy(pr) for pr in self.pulls.values() if pr["state"] == "open"]
 
@@ -76,6 +79,20 @@ class FakeGitHub:
 
     def files(self, number):
         return [{"filename": "source/isaaclab_newton/isaaclab_newton/sensors/contact.py"}]
+
+    def workflow_facts(self, pulls):
+        return {
+            pr["number"]: {
+                "head": pr["head"]["sha"],
+                "draft": pr["draft"],
+                "review_decision": "REVIEW_REQUIRED",
+                "merge_state": "BLOCKED",
+                "mergeable": "MERGEABLE",
+                "checks": "PENDING",
+                **self.pulls[pr["number"]].get("workflow", {}),
+            }
+            for pr in pulls
+        }
 
     def context(self, pr):
         return {
@@ -118,7 +135,11 @@ class FakeGitHub:
 
     def project(self, pr, record, config):
         self.writes.append(("project", pr["number"]))
-        self.projects[pr["number"]] = {"state": pr["state"], "enrolled_at": record["enrolled_at"]}
+        self.projects[pr["number"]] = {
+            "state": pr["state"],
+            "enrolled_at": record["enrolled_at"],
+            "deadline_at": record["deadline_at"],
+        }
 
 
 @pytest.fixture
@@ -366,23 +387,42 @@ class ProjectGitHub(FakeGitHub):
         self.missing = missing
         self.added = 0
         self.field_values = {}
-        self.cleared = []
         self.adapter = lifecycle.GitHub("isaac-sim/IsaacLab", None, "PVT_test")
         self.adapter.fields = {
-            name: {"id": name, "name": name, "dataType": "DATE"} for name in ("Opened", "Enrolled", "Due date")
+            "Deadline": {"id": "Deadline", "name": "Deadline", "dataType": "DATE"},
+            "Status": {
+                "id": "Status",
+                "name": "Status",
+                "options": [
+                    {"id": value, "name": value}
+                    for value in (
+                        "Unassigned",
+                        "Draft",
+                        "Requested change",
+                        "CI failure",
+                        "Pending reviews",
+                        "CI running",
+                        "Merge conflict",
+                        "Checking",
+                        "Merge blocked",
+                        "Blocked",
+                        "Ready to merge",
+                        "Merged",
+                        "Closed",
+                    )
+                ],
+            },
         }
-        for name in ("Priority", "Proposed priority", "Status"):
-            options = lifecycle.PRIORITIES if name != "Status" else ("Queued", "Reviewing", "Done", "Closed", "Waiting")
-            self.adapter.fields[name] = {
-                "id": name,
-                "name": name,
-                "options": [{"id": value, "name": value} for value in options],
-            }
         self.adapter.graphql = self.graphql
 
     def graphql(self, query, **variables):
         if "fields(first:100)" in query:
-            return {"node": {"fields": {"nodes": list(self.adapter.fields.values())}}}
+            return {
+                "node": {
+                    "fields": {"nodes": list(self.adapter.fields.values())},
+                    "workflows": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+                }
+            }
         if "addProjectV2ItemById" in query:
             self.added += 1
             self.missing = False
@@ -400,9 +440,6 @@ class ProjectGitHub(FakeGitHub):
             }
         if variables.get("field") == "Status":
             self.status = variables["value"]["singleSelectOptionId"]
-        elif "clearProjectV2ItemFieldValue" in query:
-            self.cleared.append(variables["field"])
-            self.field_values.pop(variables["field"], None)
         elif "updateProjectV2ItemFieldValue" in query:
             value = variables["value"]
             self.field_values[variables["field"]] = {
@@ -425,14 +462,66 @@ def test_deleted_project_item_recovers_on_next_poll(queue):
     assert queue[1].pull(1)["item_id"] == "ITEM_new"
 
 
-@pytest.mark.parametrize(
-    "status,assignees,expected",
-    [("Closed", ("Alice",), "Reviewing"), ("Reviewing", (), "Queued"), ("Waiting", ("Alice",), "Waiting")],
-)
-def test_project_status_tracks_reopening_and_handoffs_preserving_human_workflow(queue, status, assignees, expected):
-    api = ProjectGitHub([], status=status)
-    api.project(pull(1, assignees=assignees), {"item_id": "ITEM", "enrolled_at": NOW.isoformat()}, queue[0])
-    assert api.status == expected
+def test_project_status_follows_reviews_and_ci_without_a_push_and_preserves_manual_block(queue):
+    api = ProjectGitHub([pull(1, assignees=("Alice",))])
+    state = queue[1]
+    stages = [
+        ({}, "Pending reviews"),
+        ({"review_decision": "CHANGES_REQUESTED", "checks": "FAILURE"}, "Requested change"),
+        ({"review_decision": "APPROVED", "checks": "FAILURE"}, "CI failure"),
+        ({"review_decision": "APPROVED", "checks": "PENDING"}, "CI running"),
+        ({"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "CLEAN"}, "Ready to merge"),
+        ({"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "BEHIND"}, "Merge blocked"),
+        ({"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "CLEAN"}, "Ready to merge"),
+        ({"mergeable": "CONFLICTING", "merge_state": "DIRTY"}, "Merge conflict"),
+        ({"head": "stale-head", "review_decision": "APPROVED", "checks": "SUCCESS"}, "Checking"),
+    ]
+    for offset, (facts, expected) in enumerate(stages):
+        api.pulls[1]["workflow"] = facts
+        result = run(api, queue, now=NOW + dt.timedelta(minutes=offset))
+        assert not result["errors"]
+        assert api.status == expected
+        assert result["items"][0]["status"] == expected
+    api.status = "Blocked"  # A shepherd records an external dependency.
+    api.pulls[1]["workflow"] = stages[4][0]
+    run(api, queue, now=NOW + dt.timedelta(minutes=10))
+    assert api.status == "Blocked"
+    # A restart preserves a manual hold even when GitHub reports readiness.
+    run(api, queue, now=NOW + dt.timedelta(minutes=11))
+    assert state.pull(1)["manual_blocked"]
+    assert api.status == "Blocked"
+    api.status = "Pending reviews"  # The shepherd releases the hold.
+    run(api, queue, now=NOW + dt.timedelta(minutes=12))
+    assert api.status == "Ready to merge"
+    api.pulls[1].update(state="closed", merged_at=NOW.isoformat())
+    run(api, queue, now=NOW + dt.timedelta(minutes=13))
+    assert api.status == "Merged"
+    api.pulls[1].update(state="open", merged_at=None, draft=True)
+    run(api, queue, now=NOW + dt.timedelta(minutes=14))
+    assert api.status == "Draft"
+
+
+def test_uncertain_project_status_write_does_not_become_a_permanent_manual_hold(queue, monkeypatch):
+    api = ProjectGitHub([pull(1, assignees=("Alice",))])
+    api.pulls[1]["workflow"] = {"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "BLOCKED"}
+    graphql = api.adapter.graphql
+    lose_response = True
+
+    def uncertain(query, **variables):
+        nonlocal lose_response
+        result = graphql(query, **variables)
+        if variables.get("field") == "Status" and lose_response:
+            lose_response = False
+            raise RuntimeError("Status response lost")
+        return result
+
+    monkeypatch.setattr(api.adapter, "graphql", uncertain)
+    assert run(api, queue)["errors"]
+    assert api.status == "Merge blocked"
+    api.pulls[1]["workflow"]["merge_state"] = "CLEAN"
+    assert not run(api, queue, now=NOW + dt.timedelta(minutes=1))["errors"]
+    assert api.status == "Ready to merge"
+    assert not queue[1].pull(1).get("manual_blocked")
 
 
 def test_backlog_intake_and_assignments_are_paced_across_polls_restarts_and_days(queue, tmp_path):
@@ -738,23 +827,44 @@ def test_policy_change_refreshes_cached_fallback_and_backend_agnostic_proposals(
     assert queue[1].pull(1)["triage_model"] == "first"
 
 
-def test_project_fields_sync_dates_priority_and_clear_removed_confirmation(queue):
+def test_project_has_one_fixed_deadline_across_policy_changes_and_reopening(queue):
     api = ProjectGitHub([])
     api.adapter.check_project()
     pr = pull(1, labels=("priority:P1", "priority:proposed:P0"))
     record = {"item_id": "ITEM", "enrolled_at": NOW.isoformat()}
     api.project(pr, record, queue[0])
-    assert api.field_values["Opened"]["date"] == "2026-11-30"
-    assert api.field_values["Enrolled"]["date"] == "2026-11-30"
-    assert api.field_values["Due date"]["date"] == "2026-12-07"
-    assert api.field_values["Priority"]["optionId"] == "P1"
-    assert api.field_values["Proposed priority"]["optionId"] == "P0"
-    pr["labels"] = []
+    assert api.field_values == {"Deadline": {"field": {"id": "Deadline"}, "date": "2026-12-07"}}
+    deadline = record["deadline_at"]
+    queue[0]["overdue_days"] = 30
+    pr.update(state="closed", merged_at=None)
     api.project(pr, record, queue[0])
-    assert set(api.cleared) == {"Priority", "Proposed priority"}
-    api.adapter.fields["Due date"]["dataType"] = "TEXT"
+    assert api.status == "Closed"
+    pr.update(state="open", head={"sha": "new-push"}, assignees=[{"login": "Bob"}])
+    api.project(pr, record, queue[0])
+    assert record["deadline_at"] == deadline
+    assert api.field_values["Deadline"]["date"] == "2026-12-07"
+    api.adapter.fields["Deadline"]["dataType"] = "TEXT"
     with pytest.raises(ValueError, match="date field"):
         api.adapter.check_project(force=True)
+
+
+def test_deadline_policy_changes_only_affect_future_admissions_and_preview_never_enrolls(queue):
+    api = FakeGitHub([pull(1), pull(2, old=True, labels=("lifecycle:enroll",))])
+    preview = run(api, queue, apply=False)
+    assert not preview["errors"]
+    assert not queue[1].pull(1).get("deadline_at")
+    assert not queue[1].pull(2).get("deadline_at")
+    run(api, queue)
+    assert queue[1].pull(1)["deadline_at"] == "2026-12-07T11:00:00+00:00"
+    assert queue[1].pull(2)["deadline_at"] == "2026-12-07T12:00:00+00:00"
+    queue[0]["overdue_days"] = 30
+    api.pulls[3] = pull(3)
+    result = run(api, queue, now=NOW + dt.timedelta(days=8))
+    assert not result["errors"]
+    assert queue[1].pull(1)["deadline_at"] == "2026-12-07T11:00:00+00:00"
+    assert queue[1].pull(3)["deadline_at"] == "2026-12-30T11:00:00+00:00"
+    assert "overdue" in label_names(api, 1)
+    assert "overdue" not in label_names(api, 3)
 
 
 def test_new_prs_are_assigned_ahead_of_backlog_even_when_every_chauffeur_is_full(queue):
@@ -841,3 +951,258 @@ def test_repository_assignment_uses_its_own_scope_when_project_authentication_fa
         api.graphql("query { viewer { login } }")
     assert api.assign(1, "Alice")["assignees"] == [{"login": "Alice"}]
     assert calls == [("https://api.github.com/repos/isaac-sim/IsaacLab/issues/1/assignees", "repository-token")]
+
+
+def test_workflow_fetch_batches_repository_reads_and_rejects_stale_check_results(monkeypatch):
+    repository = SimpleNamespace(get_token=lambda **kwargs: "repository-token")
+
+    def project_token(**kwargs):
+        raise AssertionError("Review/CI tracking unnecessarily required Project access")
+
+    api = lifecycle.GitHub(
+        "isaac-sim/IsaacLab", repository, "PVT_test", project_provider=SimpleNamespace(get_token=project_token)
+    )
+    batches = []
+
+    def request(url, token, *, payload, **kwargs):
+        assert url == "https://api.github.com/graphql" and token == "repository-token"
+        ids = payload["variables"]["ids"]
+        batches.append(ids)
+        nodes = []
+        for id_ in ids:
+            number = int(id_.removeprefix("PR_"))
+            nodes.append(
+                None
+                if number == 2
+                else {
+                    "id": id_,
+                    "isDraft": False,
+                    "reviewDecision": "APPROVED",
+                    "mergeStateStatus": "CLEAN",
+                    "mergeable": "MERGEABLE",
+                    "headRefOid": f"head-{number}",
+                    "commits": {
+                        "nodes": [
+                            {
+                                "commit": {
+                                    "oid": "old-head" if number == 1 else f"head-{number}",
+                                    "statusCheckRollup": {"state": "SUCCESS"},
+                                }
+                            }
+                        ]
+                    },
+                }
+            )
+        return {"data": {"nodes": nodes}}
+
+    monkeypatch.setattr(lifecycle.review, "_request_json", request)
+    pulls = [pull(number, assignees=("Alice",)) for number in range(1, 53)]
+    facts = api.workflow_facts(pulls)
+    assert [len(batch) for batch in batches] == [50, 2]
+    assert set(facts) == set(range(3, 53))
+    assert lifecycle.workflow_status(pulls[0], facts.get(1, {})) == "Checking"
+    assert lifecycle.workflow_status(pulls[2], facts[3]) == "Ready to merge"
+
+
+def test_workflow_read_failure_still_assigns_new_pr_and_reports_checking(queue):
+    class UnavailableWorkflow(ProjectGitHub):
+        def workflow_facts(self, pulls):
+            raise RuntimeError("Review API unavailable")
+
+    api = UnavailableWorkflow([pull(1)])
+    result = run(api, queue)
+    assert api.assignments and api.assignments[0][0] == 1
+    assert api.status == "Checking"
+    assert any("Review/CI status unavailable" in error for error in result["errors"])
+
+
+def test_project_refresh_batches_unchanged_items_including_removed_items(queue, monkeypatch):
+    adapter = ProjectGitHub([]).adapter
+    records = [
+        {"item_id": f"ITEM_{number}", "enrolled_at": NOW.isoformat(), "deadline_at": "2026-12-07T12:00:00+00:00"}
+        for number in range(1, 53)
+    ]
+    calls = []
+
+    def graphql(query, **variables):
+        assert "nodes(ids:$ids)" in query, "An unchanged item made an individual Project request"
+        calls.append(variables["ids"])
+        return {
+            "nodes": [
+                None
+                if id_ == "ITEM_1"
+                else {
+                    "id": id_,
+                    "isArchived": False,
+                    "fieldValues": {
+                        "nodes": [
+                            {"field": {"id": "Status"}, "optionId": "Unassigned"},
+                            {"field": {"id": "Deadline"}, "date": "2026-12-07"},
+                        ]
+                    },
+                }
+                for id_ in variables["ids"]
+            ]
+        }
+
+    monkeypatch.setattr(adapter, "graphql", graphql)
+    adapter.refresh_project_items(records)
+    assert [len(batch) for batch in calls] == [50, 2]
+    with pytest.raises(RuntimeError, match="removed"):
+        adapter.project(pull(1), records[0], queue[0])
+    assert "item_id" not in records[0]
+    for number, record in enumerate(records[1:], 2):
+        adapter.project(pull(number), record, queue[0])
+    assert len(calls) == 2
+
+
+def test_project_setup_resumes_partial_creation_and_preserves_populated_status_options(monkeypatch):
+    api = lifecycle.GitHub("isaac-sim/IsaacLab", None, None)
+    created = False
+    fields = [
+        {
+            "id": "STATUS",
+            "name": "Status",
+            "options": [{"id": "TODO", "name": "Todo", "color": "GRAY", "description": ""}],
+        },
+        {"id": "TITLE", "name": "Title", "dataType": "TITLE"},
+        {"id": "ASSIGNEES", "name": "Assignees", "dataType": "ASSIGNEES"},
+    ]
+    writes = []
+    lose_response = True
+    populated = False
+    workflow = {"name": "Item closed", "enabled": True}
+    views = [
+        {
+            "id": "VIEW",
+            "name": "View 1",
+            "number": 1,
+            "layout": "BOARD_LAYOUT",
+            "filter": "",
+            "configuration": {"visibleFields": {"nodes": [{"id": "TITLE"}]}},
+        }
+    ]
+
+    def graphql(query, *, write=False, **variables):
+        nonlocal created, lose_response
+        if write:
+            writes.append(query)
+        if "organization(login:" in query:
+            return {
+                "organization": {
+                    "id": "ORG",
+                    "projectsV2": {
+                        "nodes": [{"id": "PVT_test", "title": "Isaac Lab PR Queue", "closed": False}]
+                        if created
+                        else [],
+                        "pageInfo": {"hasNextPage": False},
+                    },
+                },
+                "repository": {"id": "REPO"},
+            }
+        if "createProjectV2(input:" in query:
+            assert variables == {"owner": "ORG", "repository": "REPO", "title": "Isaac Lab PR Queue"}
+            created = True
+            raise RuntimeError("Create response lost")
+        if "updateProjectV2Field" in query:
+            fields[0]["options"] = [{"id": value.get("id", value["name"]), **value} for value in variables["options"]]
+            return {}
+        if "createProjectV2Field" in query:
+            fields.append({"id": "DATE", "name": "Deadline", "dataType": "DATE"})
+            if lose_response:
+                lose_response = False
+                raise RuntimeError("Field response lost")
+            return {}
+        if "views(first:100" in query:
+            return {"node": {"views": {"nodes": views, "pageInfo": {"hasNextPage": False}}}}
+        if "createProjectV2View" in query:
+            views.append(
+                {
+                    "id": "VIEW_2",
+                    "name": "PR queue",
+                    "number": 2,
+                    "layout": "TABLE_LAYOUT",
+                    "filter": "",
+                    "configuration": {"visibleFields": {"nodes": [{"id": id_} for id_ in variables["fields"]]}},
+                }
+            )
+            return {"createProjectV2View": {"projectV2View": views[-1]}}
+        if "updateProjectV2View" in query:
+            views[0].update(
+                name="PR queue",
+                layout="TABLE_LAYOUT",
+                filter="",
+                configuration={"visibleFields": {"nodes": [{"id": id_} for id_ in variables["fields"]]}},
+            )
+            return {}
+        return {
+            "node": {
+                "id": "PVT_test",
+                "url": "https://github.com/orgs/isaac-sim/projects/42",
+                "closed": False,
+                "owner": {"login": "isaac-sim"},
+                "items": {"totalCount": int(populated)},
+                "fields": {"nodes": fields},
+                "workflows": {"nodes": [workflow], "pageInfo": {"hasNextPage": False}},
+            }
+        }
+
+    monkeypatch.setattr(api, "graphql", graphql)
+    with pytest.raises(RuntimeError, match="Create response lost"):
+        api.setup_project()
+    with pytest.raises(RuntimeError, match="Field response lost"):
+        api.setup_project()
+    assert {option["name"] for option in fields[0]["options"]} == set(lifecycle.STATUSES)
+    writes.clear()
+    plan = api.setup_project()
+    assert plan["url"] == "https://github.com/orgs/isaac-sim/projects/42"
+    assert plan["id"] == "PVT_test" and plan["activated"] is False
+    assert plan["columns"] == ["Title", "Assignees", "Status", "Deadline"]
+    assert plan["view_url"] == "https://github.com/orgs/isaac-sim/projects/42/views/1"
+    assert plan["required_actions"] == ["Turn off Project workflow: Item closed"]
+    assert [field["id"] for field in views[0]["configuration"]["visibleFields"]["nodes"]] == [
+        "TITLE",
+        "ASSIGNEES",
+        "STATUS",
+        "DATE",
+    ]
+    assert len(writes) == 1
+    writes.clear()
+    api.setup_project()
+    assert not writes
+    with pytest.raises(ValueError, match="Turn off Project workflows"):
+        api.check_project()
+    workflow["enabled"] = False
+    api.check_project()
+    # An existing populated board keeps the identities and values of its older options.
+    populated = True
+    fields[0]["options"] = [{"id": "MANUAL", "name": "External hold", "color": "GRAY", "description": ""}]
+    api.setup_project()
+    assert fields[0]["options"][0]["id"] == "MANUAL"
+    views[0]["name"] = "Human view"
+    view = api.setup_project()
+    assert views[0]["name"] == "Human view"
+    assert view["view_url"].endswith("/views/2")
+    writes.clear()
+    api.setup_project()
+    assert not writes
+
+
+def test_project_setup_plan_needs_no_credentials_and_does_not_start_queue(tmp_path):
+    state = tmp_path / "never-created.sqlite3"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("ISAACLAB_", "NVIDIA_", "GITHUB_", "GH_"))
+    }
+    result = subprocess.run(
+        [sys.executable, str(Path(lifecycle.__file__)), "--setup-project", "--state", str(state)],
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["apply"] is False and plan["activated"] is False
+    assert plan["deadline_field"] == {"name": "Deadline", "type": "DATE"}
+    assert not state.exists()
