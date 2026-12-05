@@ -54,10 +54,9 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
   select people, confirm priority, close, approve, merge, or execute PR content.
   Confirm priority in the Project's Priority field. Before a PR is imported,
   exactly one `priority:P0` through `priority:P3` label seeds that field.
-  Once the row exists, edit Priority in the Project. `priority:proposed:*` remains
-  advisory and never promotes work past the cutoff.
-  Backend-independent work may receive `backend:agnostic`; uncertain impact uses
-  `backend:needs-triage`. Prompt, vocabulary, and model changes invalidate advisory caches.
+  Once the row exists, edit Priority in the Project. Proposed priority stays in
+  the advisory report and never promotes work past the cutoff.
+  Prompt, vocabulary, and model changes invalidate advisory caches.
 - The PR's native **Assignees** field identifies its shepherd. The worker adds
   one assignee and preserves manual handoffs. When several people are assigned,
   it keeps one non-author shepherd and moves the rest to reviewers. Review
@@ -81,6 +80,38 @@ The **PR queue** view uses `is:open`. The **No drafts** view uses
 `is:open -is:draft`; marking a PR ready for review brings it into that view
 automatically. Other saved views also exclude merged PRs. Completed rows remain
 in the Project's underlying history and private queue state.
+
+## Labels
+
+Labels describe the PR's purpose using short names, with a ceiling of six per PR.
+Simpler PRs have fewer labels. Examples include `bug`, `feature`, `docs`, `refactor`,
+`test`, `chore`, `perf`, `assets`, `tasks`, `sensors`, `control`, `rl`, `mimic`,
+`teleop`, `sim`, `ci`, `core`, `newton`, `physx`, and `ovphysx`.
+
+Keep one change type, up to two main topics, and one relevant backend category.
+The title's stated purpose and current changed-file ownership select the topics;
+incidental documentation, changelog fragments, and broad core paths do not
+accumulate a label for every touched directory. Cross-backend physics work uses
+`physics`; a backend label replaces the generic `sim` label. Existing descriptive
+human classifications take precedence over inference. The worker retains their
+ownership across polls and corrects its own labels when the PR's purpose changes.
+
+`overdue`, CI controls, explicit effort overrides, confirmed priority hints, and
+merge/security controls take precedence within the six-label budget. Existing
+CI trigger names such as `ci:run-docker` stay intact. If more than six operational
+controls exist, the worker reports the conflict and preserves them for a maintainer.
+Status, assignment, enrollment, and proposed priority belong in the Project or
+private state; `lifecycle:enrolled`, `lifecycle:queued`, `priority:proposed:*`, and
+placeholder classification labels are removed. A consumed `lifecycle:enroll`
+request is removed after its admission has been saved.
+
+This cleanup also covers passive backlog without enrolling or assigning it,
+fetching uncached file lists, or consuming triage budgets. Old long names and
+`type:`, `area:`, and `backend:` labels are consolidated into the short names.
+Each changed PR uses one label replacement, after refreshing its current labels
+to retain newly added controls. Replacements are spaced at least 1.2 seconds
+apart; unchanged PRs need no label request. Lost responses are reconciled before
+another write.
 
 ## Reviewers
 
@@ -430,7 +461,7 @@ drop-in while still piloting; remove it for general new-PR coverage.
 On the first live run, the worker persists the launch boundary before polling.
 Every subsequently opened PR, including drafts, is eligible for prompt ownership.
 Each fast poll retries unassigned new PRs and uncertain assignment intents. The
-tracking pass enrolls PRs in the Project, applies classification/queue labels,
+tracking pass enrolls PRs in the Project, maintains the compact purpose labels,
 sets dates, and advances the bounded backlog batch. If inference is enabled,
 the advisory brief follows asynchronously. Restarting reuses the same boundary,
 budgets, enrollment dates, and allocation history.

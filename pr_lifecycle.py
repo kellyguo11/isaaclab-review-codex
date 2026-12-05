@@ -22,6 +22,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.parse
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +112,151 @@ def workflow_status(pr: dict, facts: dict) -> str:
     if facts["merge_state"] == "CLEAN":
         return "Ready to merge"
     return "Merge blocked"
+
+
+def compact_labels(pr: dict, record: dict, config: dict, proposal: dict | None = None) -> set[str]:
+    """Keep at most six short purpose labels and preserve operational controls."""
+    labels = {item["name"] for item in pr["labels"]}
+    labels -= {"lifecycle:enrolled", "lifecycle:queued"}
+    labels = {
+        label for label in labels if not label.startswith("priority:proposed:") and not label.endswith(":needs-triage")
+    }
+    if record.get("enrolled_at"):
+        labels.discard("lifecycle:enroll")
+    labels.discard("overdue")
+    if record.get("overdue") and pr["state"] == "open":
+        labels.add("overdue")
+    protected = {
+        label
+        for label in labels
+        if label.startswith(("ci:", "ci-", "effort:", "priority:P"))
+        or label in {"overdue", "lifecycle:enroll"}
+        or re.search(r"do.?not.?merge|breaking|security|blocked", label, re.I)
+    }
+    if len(protected) > 6:
+        raise ValueError("More than six operational labels need a maintainer's decision; controls were preserved.")
+
+    kinds = {name: name for name in TYPES if name != "needs-triage"}
+    kinds.update(maintenance="chore", performance="perf")
+    topics = {name: name for name in config["areas"]}
+    topics.update(simulation="sim", actuators="control", controllers="control")
+    engines = {name: name for name in config["backends"]}
+    engines["multiple"] = "physics"
+    aliases = {
+        "bug": "bug",
+        "enhancement": "feature",
+        "documentation": "docs",
+        "asset": "assets",
+        "isaac-sim": "simulation",
+        "isaac-mimic": "mimic",
+        "isaac-lab": "core",
+        "infrastructure": "ci",
+    }
+    title = pr["title"].lower()
+    paths = []
+    if record.get("files_head") == pr["head"]["sha"]:
+        paths = record.get("paths", [])
+    elif record.get("review_files_head") == pr["head"]["sha"]:
+        paths = record.get("review_files", [])
+    paths = [path for path in paths if "/changelog.d/" not in path]
+    signals = {
+        "assets": r"\b(asset|robot|urdf|usd|mesh|articulation)s?\b",
+        "tasks": r"\b(task|environment|locomotion|manipulation)s?\b",
+        "sensors": r"\b(sensor|camera|ray.?cast|imu|lidar)s?\b",
+        "actuators": r"\b(actuator|motor|drive)s?\b",
+        "controllers": r"\b(controller|ik|inverse kinematics)s?\b",
+        "rl": r"\b(rl|ppo|rsl|reinforcement|training|policy export)\b",
+        "mimic": r"\b(mimic|imitation|demonstration)s?\b",
+        "teleop": r"\b(teleop|teleoperation|xr|openxr|cloudxr|gamepad)\b",
+        "simulation": r"\b(physics|simulation|scene|physx|newton|ovphysx|backend|launcher|kitless|isaaclab\.app)s?\b",
+        "docs": r"\b(docs|documentation|readme|tutorial|guide)\b",
+        "ci": r"\b(ci|workflow|docker|packaging|installation|dependencies|dependency)\b",
+        "core": r"\b(observation|reward|command|manager|buffer|reset)s?\b",
+    }
+    mentioned = [area for area, pattern in signals.items() if area in config["areas"] and re.search(pattern, title)]
+    mentioned.sort(key=lambda area: re.search(signals[area], title).start())
+    if set(mentioned) - {"core"}:
+        mentioned = [area for area in mentioned if area != "core"]
+    votes: Counter[str] = Counter()
+    for path in paths:
+        matches = {area for area, pattern in config["areas"].items() if re.search(pattern, path)}
+        if matches - {"core"}:
+            matches.discard("core")
+        votes.update(matches)
+    domains = set(votes) - {"docs", "ci"}
+    ranked = sorted(domains or votes, key=lambda area: (-votes[area], area))
+    inferred_areas = mentioned[:2] or [area for area in ranked[:2] if votes[area] >= votes[ranked[0]] / 2]
+    if not inferred_areas:
+        legacy = {value for name, value in aliases.items() if name in labels and value in config["areas"]}
+        inferred_areas = sorted(legacy, key=lambda value: (value in {"docs", "ci", "core"}, value))[:2]
+    backend_mentions = [name for name in config["backends"] if re.search(r"\b" + re.escape(name) + r"\b", title)]
+    inferred_backends = backend_mentions or [
+        name for name, pattern in config["backends"].items() if any(re.search(pattern, path) for path in paths)
+    ]
+    if len(inferred_backends) > 1 and not backend_mentions:
+        backend_paths = sum(any(re.search(pattern, path) for pattern in config["backends"].values()) for path in paths)
+        if not re.search(r"\b(physics|simulation|backend)s?\b", title) and backend_paths < len(paths) / 2:
+            inferred_backends = []
+    verbs = {
+        "fix": "bug",
+        "bug": "bug",
+        "feat": "feature",
+        "add": "feature",
+        "docs": "docs",
+        "refactor": "refactor",
+        "remove": "refactor",
+        "move": "refactor",
+        "replace": "refactor",
+        "test": "test",
+        "chore": "maintenance",
+        "ci": "maintenance",
+        "build": "maintenance",
+        "perf": "performance",
+    }
+    prefix = re.match(r"^\s*\[?(" + "|".join(verbs) + r")\b", title)
+    inferred_type = verbs[prefix[1]] if prefix else None
+    if not inferred_type:
+        inferred_type = "bug" if "bug" in labels else "feature" if "enhancement" in labels else None
+    if not inferred_type and paths and all(re.search(config["areas"].get("docs", "^docs/"), path) for path in paths):
+        inferred_type = "docs"
+    inferred = {"type": [inferred_type] if inferred_type else [], "area": inferred_areas, "backend": inferred_backends}
+    maps = {"type": kinds, "area": topics, "backend": engines}
+    selected = {}
+    automatic = {}
+    for axis, names in maps.items():
+        short_names = set(names.values()) - ({"docs"} if axis == "type" else set())
+        existing = {label for label in labels if label.startswith(axis + ":") or label in short_names}
+        manual = existing - set(record.get("owned_axes", {}).get(axis, []))
+        if manual:
+            values = [label.split(":", 1)[-1] for label in sorted(manual)]
+        elif proposal and proposal["confidence"] >= config["minimum_confidence"]:
+            values = [proposal["type"]] if axis == "type" else proposal[axis + "s"]
+        else:
+            values = inferred[axis]
+        values = [value for value in values if value not in {"agnostic", "needs-triage"}]
+        if axis == "area":
+            values = sorted(values, key=lambda value: (value not in mentioned, -votes[value], value))[:2]
+        elif axis == "backend":
+            values = ["multiple"] if len(set(values)) > 1 else values
+        else:
+            values = values[:1]
+        selected[axis] = list(dict.fromkeys(names.get(value, value) for value in values))
+        automatic[axis] = set(selected[axis]) if not manual else set()
+    if selected["backend"]:
+        selected["area"] = [name for name in selected["area"] if name != "sim"]
+    known = set(aliases) | set().union(*(set(names.values()) for names in maps.values()))
+    extra = labels - protected - known - {label for label in labels if label.startswith(("type:", "area:", "backend:"))}
+    preferred = [
+        *sorted(protected),
+        *selected["type"],
+        *selected["area"][:1],
+        *selected["backend"],
+        *selected["area"][1:],
+        *sorted(extra),
+    ]
+    desired = set(list(dict.fromkeys(preferred))[:6])
+    record["owned_axes"] = {axis: sorted(values & desired) for axis, values in automatic.items()}
+    return desired
 
 
 def project_plan(repository: str) -> dict:
@@ -337,6 +483,7 @@ class GitHub:
         self.project_id = project_id
         self.fields: dict[str, Any] = {}
         self.known_labels: set[str] | None = None
+        self.labels_written_at = 0.0
         self.assignees: set[str] = set()
         self.assignees_checked = 0.0
         self.project_fields_checked = 0.0
@@ -467,6 +614,14 @@ class GitHub:
         }
 
     def set_labels(self, pr: dict, add: set[str], remove: set[str]) -> None:
+        if not add and not remove:
+            return
+        path = f"{self.root}/issues/{pr['number']}/labels"
+        current = self.listing(path)
+        desired = ({item["name"] for item in current} | add) - remove
+        if desired == {item["name"] for item in current}:
+            pr["labels"] = current
+            return
         if self.known_labels is None:
             self.known_labels = {item["name"] for item in self.listing(f"{self.root}/labels")}
         for name in sorted(add - self.known_labels):
@@ -478,10 +633,14 @@ class GitHub:
                 self.known_labels = None
                 raise
             self.known_labels.add(name)
-        if add:
-            self.request(f"{self.root}/issues/{pr['number']}/labels", "POST", {"labels": sorted(add)})
-        for name in sorted(remove):
-            self.request(f"{self.root}/issues/{pr['number']}/labels/{urllib.parse.quote(name, safe='')}", "DELETE")
+        delay = 1.2 - (time.monotonic() - self.labels_written_at)
+        if delay > 0:
+            time.sleep(delay)
+        self.labels_written_at = time.monotonic()
+        response = self.request(path, "PUT", {"labels": sorted(desired)})
+        if {item["name"] for item in response} != desired:
+            raise RuntimeError("GitHub has not confirmed the updated PR labels.")
+        pr["labels"] = response
 
     def assign(self, number: int, login: str) -> dict:
         try:
@@ -1832,60 +1991,6 @@ def reconcile(
                 continue
             if apply:
                 store.save(number, record)  # Persist enrollment before the first external write.
-            additions = {"lifecycle:enrolled"} - labels
-            removals: set[str] = set()
-            if proposal and proposal["confidence"] >= config["minimum_confidence"]:
-                for axis, values in (
-                    ("type", [proposal["type"]]),
-                    ("area", proposal["areas"]),
-                    ("backend", proposal["backends"]),
-                ):
-                    current_axis = {label for label in labels if label.startswith(axis + ":")}
-                    owned = set(record.get("owned_axes", {}).get(axis, []))
-                    if not current_axis or current_axis == owned:
-                        desired = {f"{axis}:{value}" for value in values}
-                        additions.update(desired)
-                        removals.update(current_axis - desired)
-                        record.setdefault("owned_axes", {})[axis] = sorted(desired)
-                proposed = f"priority:proposed:{proposal['priority']}"
-                current_proposals = {label for label in labels if label.startswith("priority:proposed:")}
-                if not current_proposals or current_proposals == {record.get("owned_priority")}:
-                    additions.add(proposed)
-                    removals.update(current_proposals - {proposed})
-                    record["owned_priority"] = proposed
-            # Missing/failed inference leaves explicit triage work, not an unlabeled or blocked queue.
-            for axis in ("type", "area", "backend"):
-                if not any(label.startswith(axis + ":") for label in labels | additions):
-                    desired = {f"{axis}:needs-triage"}
-                    if axis in ("area", "backend"):
-                        rules = config["areas" if axis == "area" else "backends"]
-                        desired = {
-                            f"{axis}:{name}"
-                            for name, pattern in rules.items()
-                            if any(re.search(pattern, path) for path in record["paths"])
-                        } or desired
-                    else:
-                        prefix = re.match(
-                            r"(fix|feat|docs|refactor|test|chore|ci|build|perf)(?:\([^)]*\))?!?:", pr["title"], re.I
-                        )
-                        mapping = {
-                            "fix": "bug",
-                            "feat": "feature",
-                            "docs": "docs",
-                            "refactor": "refactor",
-                            "test": "test",
-                            "chore": "maintenance",
-                            "ci": "maintenance",
-                            "build": "maintenance",
-                            "perf": "performance",
-                        }
-                        if prefix:
-                            desired = {"type:" + mapping[prefix[1].lower()]}
-                    additions.update(desired)
-                    record.setdefault("owned_axes", {})[axis] = sorted(desired)
-            if not any(label.startswith("priority:proposed:") for label in labels | additions):
-                additions.add("priority:proposed:P2")
-                record["owned_priority"] = "priority:proposed:P2"
             pending_numbers = {item["number"] for item in store.allocations(pending=True)}
             legacy = timestamp(pr["created_at"]) < launch
             can_assign = (
@@ -1953,15 +2058,7 @@ def reconcile(
                             }
                         )
                         preview_cursor = (config["chauffeurs"].index(login) + 1) % len(config["chauffeurs"])
-            if not pr["assignees"]:
-                additions.add("lifecycle:queued")
-            if pr["assignees"]:
-                removals.update(labels & {"lifecycle:queued"})
             overdue = now > deadline(pr, record)
-            if overdue:
-                additions.add("overdue")
-            else:
-                removals.update(labels & {"overdue"})
             result["overdue"] = overdue
             record["overdue"] = overdue
             result["deadline"] = record["deadline_at"]
@@ -1969,10 +2066,12 @@ def reconcile(
             result["status"] = workflow_status(pr, record.get("workflow", {}))
             if len(pr["assignees"]) > 1:
                 summary["warnings"].append(f"#{number} has multiple manual assignees; choose one accountable shepherd")
-            result["proposed_labels"] = sorted(additions)
+            desired_labels = compact_labels(pr, record, config, proposal)
+            result["proposed_labels"] = sorted(desired_labels - labels)
+            result["removed_labels"] = sorted(labels - desired_labels)
             if apply:
-                api.set_labels(pr, additions - labels, removals)
-                pr["labels"] = [{"name": name} for name in (labels | additions) - removals]
+                store.save(number, record)  # Preserve classification ownership before ambiguous label writes.
+                api.set_labels(pr, desired_labels - labels, labels - desired_labels)
                 # Read manual holds every tracking pass; the adapter writes changed values only.
                 if project_ready:
                     api.project(pr, record, config)
@@ -2017,11 +2116,8 @@ def reconcile(
                 record["closed"] = False
                 record["overdue"] = now > deadline(pr, record)
                 labels = {item["name"] for item in pr["labels"]}
-                api.set_labels(
-                    pr,
-                    {"overdue"} - labels if record["overdue"] else set(),
-                    labels & {"overdue"} if not record["overdue"] else set(),
-                )
+                desired_labels = compact_labels(pr, record, config)
+                api.set_labels(pr, desired_labels - labels, labels - desired_labels)
                 api.project(pr, record, config)
                 inventory_added += int(created)
             except (RuntimeError, ValueError) as error:

@@ -159,6 +159,7 @@ class FakeGitHub:
         self.writes.append(("labels", pr["number"], add, remove))
         labels = {item["name"] for item in self.pulls[pr["number"]]["labels"]}
         self.pulls[pr["number"]]["labels"] = [{"name": name} for name in (labels | add) - remove]
+        pr["labels"] = copy.deepcopy(self.pulls[pr["number"]]["labels"])
         self.touch(pr["number"])
 
     def brief(self, pr, body):
@@ -366,7 +367,6 @@ def test_legacy_assignments_consume_effort_capacity_but_closed_prs_do_not(queue)
     api = FakeGitHub([*legacy, pull(1, old=True, labels=("lifecycle:enroll",))])
     run(api, queue)
     assert not api.assignments
-    assert "lifecycle:queued" in label_names(api, 1)
     api.pulls[10].update(state="closed", merged_at=NOW.isoformat())
     run(api, queue)
     assert api.assignments == [(1, "Alice")]
@@ -412,7 +412,7 @@ def test_model_failure_and_persistent_budget_do_not_block_queue_management(queue
     result = run(api, queue, llm=True)
     assert result["warnings"] and not result["errors"]
     assert api.assignments == [(1, "Alice")]
-    assert {"type:bug", "area:sensors", "backend:newton", "priority:proposed:P2"} <= label_names(api, 1)
+    assert {"bug", "sensors", "newton"} <= label_names(api, 1)
     run(api, queue, llm=True)
     assert len(calls) == 1
     assert queue[1].meta("model-calls:2026-11-30") == "1"
@@ -456,7 +456,7 @@ def test_llm_caching_advisory_disposition_and_human_overrides(queue, monkeypatch
     api.touch(1)
     result = run(api, queue, llm=True)
     assert len(calls) == 2
-    assert {"type:feature", "area:docs", "backend:physx", "priority:P0", "priority:proposed:P3"} <= label_names(api, 1)
+    assert {"feature", "docs", "physx", "priority:P0"} <= label_names(api, 1)
     assert result["items"][0]["weight"] == 1
 
 
@@ -786,16 +786,16 @@ def test_backlog_inventory_can_be_prioritized_without_bulk_assignment_or_resetti
     assert api.assignments == [(1, "Alice")]
     assert result["backlog_admissions_today"] == 1
     assert api.projects[1]["deadline_at"] == "2026-10-08T12:00:00+00:00"
-    assert all(label_names(api, number) == {"overdue"} for number in range(2, 16))
+    assert all("overdue" in label_names(api, number) for number in range(2, 16))
     api.pulls[2]["labels"].append({"name": "overdue"})
     api.pulls[2]["state"] = "closed"
     run(api, queue)
     assert api.projects[2]["state"] == "closed"
-    assert label_names(api, 2) == set()
+    assert "overdue" not in label_names(api, 2)
     api.pulls[2]["state"] = "open"
     run(api, queue)
     assert api.projects[2]["state"] == "open" and api.projects[2]["deadline_at"] == "2026-10-08T12:00:00+00:00"
-    assert label_names(api, 2) == {"overdue"}
+    assert "overdue" in label_names(api, 2)
 
 
 def test_priority_cutoff_gates_backlog_recovery_and_triage_but_keeps_new_pr_ownership(queue, monkeypatch):
@@ -912,7 +912,6 @@ def test_unavailable_assignee_is_skipped_without_blocking_tracking(queue):
     result = run(api, queue)
     assert result["warnings"] and not result["errors"]
     assert api.assignments == [(2, "Bob")]
-    assert "lifecycle:queued" in label_names(api, 1)
 
 
 def test_unknown_legacy_workload_reserves_capacity_while_other_chauffeurs_continue(queue):
@@ -1121,12 +1120,15 @@ def test_invalid_policy_is_rejected_before_startup(queue, field, value):
         lifecycle.validate_config({**queue[0], field: value})
 
 
-def test_label_creation_recovers_when_the_successful_response_is_lost(monkeypatch):
+def test_label_updates_recover_lost_responses_and_preserve_current_ci_controls(monkeypatch):
     api = lifecycle.GitHub("isaac-sim/IsaacLab", None, None)
-    labels = set()
+    labels = {"old", "ci:run-docker"}
     creation_attempts = []
-    applied = []
-    monkeypatch.setattr(api, "listing", lambda path: [{"name": name} for name in labels])
+    applied = ["old", "ci:run-docker"]
+    replacements = []
+    monkeypatch.setattr(
+        api, "listing", lambda path: [{"name": name} for name in (labels if path == f"{api.root}/labels" else applied)]
+    )
 
     def request(path, method="GET", payload=None):
         if path.endswith("/labels") and "name" in payload:
@@ -1135,15 +1137,111 @@ def test_label_creation_recovers_when_the_successful_response_is_lost(monkeypatc
                 raise RuntimeError("Label already exists")
             labels.add(payload["name"])
             raise RuntimeError("Label creation response lost")
-        applied.extend(payload["labels"])
-        return {}
+        assert method == "PUT"
+        replacements.append(payload)
+        applied[:] = payload["labels"]
+        raise RuntimeError("Label replacement response lost")
 
     monkeypatch.setattr(api, "request", request)
     with pytest.raises(RuntimeError, match="response lost"):
-        api.set_labels(pull(1), {"overdue"}, set())
-    api.set_labels(pull(1), {"overdue"}, set())
+        api.set_labels(pull(1), {"overdue"}, {"old"})
+    with pytest.raises(RuntimeError, match="replacement response lost"):
+        api.set_labels(pull(1), {"overdue"}, {"old"})
+    api.set_labels(pull(1), {"overdue"}, {"old"})
     assert creation_attempts == ["overdue"]
-    assert applied == ["overdue"]
+    assert len(replacements) == 1
+    assert set(applied) == {"overdue", "ci:run-docker"}
+
+
+def test_labels_describe_the_main_purpose_with_a_six_label_ceiling_and_stable_ownership(queue):
+    class BroadGitHub(FakeGitHub):
+        def files(self, number):
+            return [
+                {"filename": path}
+                for path in (
+                    "source/isaaclab_newton/physics.py",
+                    "source/isaaclab_ov/physics.py",
+                    "source/isaaclab_isaacsim/physics.py",
+                    "source/isaaclab/isaaclab/sensors/camera.py",
+                    "source/isaaclab_teleop/xr.py",
+                    "source/isaaclab_tasks/task.py",
+                    "docs/guide.rst",
+                    "docs/api.rst",
+                    "docs/install.rst",
+                )
+            ]
+
+    axes = {
+        "type": ["type:needs-triage"],
+        "area": ["area:" + name for name in queue[0]["areas"]],
+        "backend": ["backend:" + name for name in queue[0]["backends"]],
+    }
+    pr = pull(
+        1,
+        labels=(
+            "documentation",
+            "isaac-lab",
+            "lifecycle:enrolled",
+            "priority:proposed:P2",
+            "dev team",
+            "ci:run-docker",
+            "ci:run-ovstage",
+            *(label for names in axes.values() for label in names),
+        ),
+    )
+    pr["title"] = "Fix teleoperation camera capture"
+    api = BroadGitHub([pr])
+    queue[1].save(1, {"owned_axes": axes})
+    now = NOW + dt.timedelta(days=8)
+    assert not run(api, queue, now=now)["errors"]
+    assert label_names(api, 1) == {"bug", "teleop", "sensors", "overdue", "ci:run-docker", "ci:run-ovstage"}
+    api.writes.clear()
+    assert not run(api, queue, now=now)["errors"]
+    assert not any(write[0] == "labels" for write in api.writes)
+    api.pulls[1]["title"] = "Fix the Newton contact sensor"
+    assert not run(api, queue, now=now)["errors"]
+    assert "newton" in label_names(api, 1) and "teleop" not in label_names(api, 1)
+    api.pulls[1]["title"] = "Fix physics backend defaults"
+    assert not run(api, queue, now=now)["errors"]
+    assert "physics" in label_names(api, 1)
+    assert not label_names(api, 1) & {"newton", "physx", "ovphysx"}
+
+
+def test_backlog_gets_short_context_labels_without_admission_or_file_fetches(queue):
+    class PassiveGitHub(FakeGitHub):
+        def files(self, number):
+            raise AssertionError("Passive label cleanup fetched uncached files")
+
+    pr = pull(
+        1,
+        old=True,
+        labels=(
+            "documentation",
+            "asset",
+            "isaac-lab",
+            "infrastructure",
+            "isaac-mimic",
+            "isaac-sim",
+            "enhancement",
+            "ci:run-docker",
+        ),
+    )
+    pr["title"] = "Add a teleoperation camera"
+    api = PassiveGitHub([pr])
+    assert not run(api, queue)["errors"]
+    assert label_names(api, 1) == {"feature", "teleop", "sensors", "overdue", "ci:run-docker"}
+    assert not api.assignments and not queue[1].allocations()
+    assert not queue[1].pull(1).get("enrolled_at")
+    assert queue[1].meta("backlog-admissions:2026-11-30") is None
+
+
+def test_excess_operational_controls_are_reported_without_removing_them(queue):
+    controls = {f"ci:manual-{index}" for index in range(6)} | {"ci-arm-only"}
+    api = FakeGitHub([pull(1, labels=controls)])
+    result = run(api, queue)
+    assert any("More than six operational labels" in error for error in result["errors"])
+    assert controls <= label_names(api, 1)
+    assert not any(write[0] == "labels" for write in api.writes)
 
 
 def test_policy_change_refreshes_cached_fallback_and_backend_agnostic_proposals(queue, monkeypatch):
@@ -1163,7 +1261,7 @@ def test_policy_change_refreshes_cached_fallback_and_backend_agnostic_proposals(
     assert len(calls) == 2
     assert queue[1].pull(1)["triage_model"] == "fallback"
     assert len(queue[1].pull(1)["triage_failures"]) == 1
-    assert "backend:agnostic" in label_names(api, 1)
+    assert not any(name.startswith("backend:") for name in label_names(api, 1))
     queue[0]["areas"]["new-area"] = "^new/"
     run(api, queue, llm=True)
     assert len(calls) == 3
@@ -1238,7 +1336,6 @@ def test_new_prs_are_assigned_ahead_of_backlog_even_when_every_chauffeur_is_full
     assert all(login.lower() != api.pulls[number]["user"]["login"].lower() for number, login in api.assignments)
     assert result["new_pr_assignment_attempts"] == 7
     assert result["backlog_assignment_attempts_today"] == 0
-    assert "lifecycle:queued" in label_names(api, 100)
 
 
 def test_fast_poll_assigns_new_pr_without_scanning_backlog_or_waiting_for_project(queue):
