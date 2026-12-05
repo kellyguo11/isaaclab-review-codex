@@ -87,7 +87,8 @@ class FakeGitHub:
         assert "requestReviewsByLogin" in query and variables["write"] and not variables["use_project_token"]
         pr = next(pr for pr in self.pulls.values() if pr["node_id"] == variables["pull"])
         self.review_requests.append((pr["number"], "POST", "graphql", variables))
-        pr["requested_reviewers"] = [{"login": login} for login in variables["reviewers"]]
+        reviewers = {r["login"] for r in pr["requested_reviewers"]} if "union:true" in query else set()
+        pr["requested_reviewers"] = [{"login": login} for login in sorted(reviewers | set(variables["reviewers"]))]
         return {"requestReviewsByLogin": {"pullRequest": {"id": pr["node_id"]}}}
 
     def check_project(self):
@@ -191,8 +192,6 @@ def queue(tmp_path):
     config["backlog_prs_per_day"] = 2
     config["max_backlog_assignments_per_poll"] = 100
     config["max_work_priority"] = "P3"
-    config["reviewer_rules"] = [["^", ["Alice", "Bob", "Carol", "Dave"]]]
-    config["required_core_review"] = {"branches": "^main$", "reviewers": ["Alice", "Bob", "Carol", "Dave"]}
     state = lifecycle.Store(tmp_path / "lifecycle.sqlite3", config["repository"])
     state.set_meta("launch_at", "2026-11-29T12:00:00+00:00")
     yield config, state
@@ -210,67 +209,62 @@ def label_names(api, number):
     return {item["name"] for item in api.pulls[number]["labels"]}
 
 
-def test_participant_cleanup_selects_assignee_and_one_domain_reviewer_without_repeated_requests(queue):
-    queue[0]["reviewer_rules"].append(["/sensors/", ["Carol", "Dave", "Erin"]])
-    queue[0]["required_core_review"]["reviewers"] = ["Alice", "Frank"]
+def test_only_shepherd_is_requested_and_human_reviewers_survive_pushes_completion_and_handoffs(queue):
     api = ProjectGitHub([pull(1, author="Dave", assignees=("Alice", "Bob"))])
-    api.pulls[1]["requested_reviewers"] = [
-        {"login": login} for login in ("Carol", "Alice", *(f"Unrelated{i}" for i in range(11)))
-    ]
+    api.pulls[1]["requested_reviewers"] = [{"login": "Carol"}, {"login": "Eve"}]
     api.pulls[1]["requested_teams"] = [{"slug": "isaac-lab-core-team"}]
-    api.reviews[1] = [{"user": {"login": "Carol", "type": "User"}, "state": "APPROVED"}]
-    api.reviews[1].append({"user": {"login": "Alice", "type": "User"}, "state": "APPROVED"})
-    result = run(api, queue)
-    assert not result["errors"]
+    assert not run(api, queue)["errors"]
     assert api.pulls[1]["assignees"] == [{"login": "Alice"}]
-    assert api.field_values["Dedicated reviewers"]["text"] == "Alice, Carol"
-    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Alice", "Carol"}
+    assert api.field_values["Dedicated reviewers"]["text"] == "Alice, Carol, Eve"
+    assert {r["login"] for r in api.pulls[1]["requested_reviewers"]} == {"Alice", "Carol", "Eve"}
     assert api.pulls[1]["requested_teams"] == [{"slug": "isaac-lab-core-team"}]
+    requests = [call for call in api.review_requests if call[2] == "graphql"]
+    assert len(requests) == 1 and requests[0][3]["reviewers"] == ["Alice"]
     assert api.review_requests[0][1] == "POST"
     assert next(i for i, call in enumerate(api.review_requests) if call[2].endswith("assignees")) > 0
-    api.reviews[1].append({"user": {"login": "Bob", "type": "User"}, "state": "APPROVED"})
-    api.pulls[1]["requested_reviewers"] = []
-    api.pulls[99] = pull(99, old=True)
-    api.pulls[99]["requested_reviewers"] = [{"login": "Carol"}]
+    api.pulls[1]["requested_reviewers"].append({"login": "Frank"})
+    assert not run(api, queue)["errors"]
+    assert api.field_values["Dedicated reviewers"]["text"] == "Alice, Carol, Eve, Frank"
+    api.reviews[1] = [{"user": {"login": login, "type": "User"}, "state": "APPROVED"} for login in ("Alice", "Carol")]
+    api.pulls[1]["requested_reviewers"] = [{"login": "Eve"}, {"login": "Frank"}]
     calls = len(api.review_requests)
-    assert not run(api, queue, only_prs={1})["errors"]
+    assert not run(api, queue)["errors"]
     api.pulls[1]["head"]["sha"] = "next-head"
-    assert not run(api, queue, only_prs={1})["errors"]
+    assert not run(api, queue)["errors"]
     assert len(api.review_requests) == calls
-    assert set(queue[1].pull(1)["participants"]["reviewers"]) == {"Alice", "Carol"}
+    assert api.field_values["Dedicated reviewers"]["text"] == "Alice, Carol, Eve, Frank"
     api.pulls[1]["assignees"] = [{"login": "Erin"}]
-    assert not run(api, queue, only_prs={1})["errors"]
-    assert api.field_values["Dedicated reviewers"]["text"] == "Erin, Alice"
+    assert not run(api, queue)["errors"]
+    assert api.field_values["Dedicated reviewers"]["text"] == "Erin, Carol, Eve, Frank"
+    assert {r["login"] for r in api.pulls[1]["requested_reviewers"]} == {"Erin", "Eve", "Frank"}
     api.pulls[1]["draft"] = True
     calls = len(api.review_requests)
-    assert not run(api, queue, only_prs={1})["errors"]
-    assert "Dedicated reviewers" not in api.field_values
+    assert not run(api, queue)["errors"]
+    assert "Dedicated reviewers" not in api.field_values and len(api.review_requests) == calls
+
+
+def test_shepherd_chooses_additional_reviewers_and_existing_change_requests_are_preserved(queue):
+    api = FakeGitHub([pull(1, assignees=("Alice", "Bob"))])
+    api.pulls[1]["requested_reviewers"] = [{"login": "Eve"}, {"login": "Specialist"}]
+    api.reviews[1] = [{"user": {"login": "Eve", "type": "User"}, "state": "CHANGES_REQUESTED"}]
+    assert not run(api, queue)["errors"]
+    assert {r["login"] for r in api.pulls[1]["requested_reviewers"]} == {"Alice", "Eve", "Specialist"}
+    assert api.reviews[1][0]["state"] == "CHANGES_REQUESTED"
+    api.pulls[99] = pull(99, old=True)
+    api.pulls[99]["requested_reviewers"] = [{"login": "ManualReviewer"}]
+    calls = len(api.review_requests)
+    assert not run(api, queue)["errors"]
+    assert not api.pulls[99]["assignees"]
+    assert api.pulls[99]["requested_reviewers"] == [{"login": "ManualReviewer"}]
     assert len(api.review_requests) == calls
 
 
-def test_participant_cleanup_keeps_required_specialists_and_preserves_change_requests(queue):
-    queue[0]["reviewer_rules"].extend([["^camera/", ["Carol"]], ["^physics/", ["Dave"]]])
-    queue[0]["required_core_review"]["reviewers"] = ["Frank", "Grace"]
-    api = FakeGitHub([pull(1, assignees=("Alice", "Bob"))])
-    api.files = lambda number: [{"filename": "camera/a.py"}, {"filename": "physics/b.py"}]
-    api.pulls[1]["requested_reviewers"] = [{"login": "Eve"}, {"login": "Unrelated"}]
-    api.reviews[1] = [
-        {"user": {"login": "Eve", "type": "User"}, "state": "CHANGES_REQUESTED"},
-        {"user": {"login": "robot", "type": "Bot"}, "state": "CHANGES_REQUESTED"},
-    ]
-    assert not run(api, queue)["errors"]
-    plan = queue[1].pull(1)["participants"]
-    assert plan["specialized"] and set(plan["reviewers"]) == {"Alice", "Carol", "Dave", "Frank"}
-    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == set(plan["reviewers"])
-    assert api.reviews[1][0]["state"] == "CHANGES_REQUESTED"
-
-
-def test_author_assignee_is_replaced_by_one_of_the_dedicated_reviewers(queue):
+def test_author_assignee_is_replaced_by_a_non_author_shepherd_without_selecting_a_second_reviewer(queue):
     api = ProjectGitHub([pull(1, author="Alice", assignees=("Alice",))])
     assert not run(api, queue)["errors"]
     assert api.pulls[1]["assignees"] == [{"login": "Bob"}]
-    assert api.field_values["Dedicated reviewers"]["text"] == "Bob, Carol"
-    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Bob", "Carol"}
+    assert api.field_values["Dedicated reviewers"]["text"] == "Bob"
+    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Bob"}
     calls = len(api.review_requests)
     assert not run(api, queue)["errors"]
     assert len(api.review_requests) == calls and api.assignments == [(1, "Bob")]
@@ -291,7 +285,7 @@ def test_lost_review_request_response_preserves_assignees_and_retries_without_du
     api.pulls[1]["requested_reviewers"] = [{"login": "Unrelated"}]
     assert any("response lost" in error for error in run(api, queue)["errors"])
     assert api.pulls[1]["assignees"] == [{"login": "Alice"}, {"login": "Bob"}]
-    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Alice", "Bob"}
+    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Alice", "Unrelated"}
     calls = len(api.review_requests)
     assert not run(api, queue)["errors"]
     assert len(api.review_requests) == calls

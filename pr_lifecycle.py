@@ -293,101 +293,15 @@ def project_plan(repository: str) -> dict:
     }
 
 
-def participant_plan(
-    pr: dict, files: list[str], reviews: list[dict], config: dict, workload: dict, previous: dict | None = None
-) -> dict:
-    """Include the shepherd in a dedicated review pair covering the changed areas."""
-    author = pr["user"]["login"].lower()
-    groups = set()
-    for path in files:
-        owners = []
-        specific = False
-        for pattern, candidates in config["reviewer_rules"]:
-            if re.search(pattern, path):
-                owners = candidates
-                specific = pattern != "^"
-        group = frozenset(login for login in owners if login.lower() != author)
-        if group and specific:
-            groups.add(group)
-    if not groups:
-        groups.add(frozenset(login for login in config["reviewer_rules"][0][1] if login.lower() != author))
-    domain_groups = set(groups)
-    core = config["required_core_review"]
-    if re.search(core["branches"], pr.get("base", {}).get("ref", "main")):
-        groups.add(frozenset(login for login in core["reviewers"] if login.lower() != author))
-    candidates = set().union(*groups)
-    candidates = {login for login in candidates if login.lower() != author}
-    assigned = [
-        item["login"]
-        for item in pr["assignees"]
-        if item["login"].lower() != author
-        and item.get("type") != "Bot"
-        and not item["login"].lower().endswith(("[bot]", "-bot"))
-    ]
-    requested = {item["login"].lower() for item in pr.get("requested_reviewers", [])}
-    latest = {}
-    reviewed = set()
-    for review_ in reviews:
-        login = (review_.get("user") or {}).get("login")
-        if (
-            login
-            and review_.get("user", {}).get("type") != "Bot"
-            and review_["state"] in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
-        ):
-            reviewed.add(login)
-        if (
-            login
-            and review_.get("user", {}).get("type") != "Bot"
-            and review_["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
-        ):
-            latest[login] = review_["state"]
-    shepherd = max(
-        assigned,
-        key=lambda login: (latest.get(login) != "CHANGES_REQUESTED", sum(login in group for group in groups)),
-        default=None,
-    )
-    moved = list(dict.fromkeys([*(previous or {}).get("moved_assignees", []), *assigned]))
-    moved = [login for login in moved if login != shepherd and login.lower() != author]
-    reviewers = [shepherd] if shepherd else []
-    uncovered = [group for group in groups if not group.intersection(reviewers)]
-    if len(candidates | set(reviewers)) < 2:
-        candidates.update(login for login in config["reviewer_rules"][0][1] if login.lower() != author)
-    while candidates - set(reviewers) and (len(reviewers) < 2 or uncovered):
-        login = min(
-            candidates - set(reviewers),
-            key=lambda value: (
-                -sum(value in group for group in uncovered),
-                value not in (previous or {}).get("reviewers", []),
-                latest.get(value) != "APPROVED",
-                value not in reviewed,
-                value.lower() not in requested,
-                value not in moved,
-                -sum(value in group for group in domain_groups),
-                workload.get(value.lower(), 0),
-                value.lower(),
-            ),
-        )
-        reviewers.append(login)
-        uncovered = [group for group in uncovered if login not in group]
-    return {
-        "shepherd": shepherd,
-        "reviewers": reviewers,
-        "moved_assignees": moved,
-        "specialized": len(reviewers) > 2,
-        "uncovered_areas": [sorted(group) for group in uncovered],
-    }
-
-
-def participant_key(pr: dict, config: dict, record: dict) -> str:
+def participant_key(pr: dict, record: dict) -> str:
+    """Refresh shepherd requests and displayed human choices when PR participants change."""
     return hashlib.sha256(
         json.dumps(
             [
-                "shepherd-reviewer-pair-v1",
+                "shepherd-only-v1",
                 pr["head"]["sha"],
-                pr.get("base", {}).get("ref"),
                 sorted(item["login"].lower() for item in pr["assignees"]),
-                config["reviewer_rules"],
-                config["required_core_review"],
+                sorted(item["login"].lower() for item in pr.get("requested_reviewers", [])),
                 record.get("workflow", {}).get("review_decision"),
             ],
             sort_keys=True,
@@ -665,83 +579,102 @@ class GitHub:
             raise AssignmentRefused(f"GitHub refused assignment to {login}; check repository access.")
         return response
 
-    def participants(self, pr: dict, record: dict, config: dict, workload: dict, *, save) -> dict:
-        """Request the selected reviewers before releasing redundant assignees."""
+    def participants(self, pr: dict, record: dict, config: dict, *, save) -> dict:
+        """Request only the shepherd and preserve reviewers chosen by people."""
         current = self.pull(pr["number"])
-        if current["state"] != "open" or current["draft"]:
+        if current["state"] != "open" or current["draft"] or not current["assignees"]:
             return {}
         if current["head"]["sha"] != pr["head"]["sha"] or current["assignees"] != pr["assignees"]:
             raise RuntimeError("PR head or assignees changed; participant cleanup deferred.")
-        if record.get("review_files_head") != current["head"]["sha"]:
-            files = self.files(current["number"])
-            if len(files) >= 3000:
-                raise ValueError("Changed-file list may be truncated; choose reviewers manually.")
-            record["review_files"] = [item["filename"] for item in files]
-            record["review_files_head"] = current["head"]["sha"]
-        reviews = self.listing(f"{self.root}/pulls/{current['number']}/reviews")
-        plan = participant_plan(current, record["review_files"], reviews, config, workload, record.get("participants"))
-        if current["assignees"] and plan["shepherd"] is None:
+        author = current["user"]["login"].lower()
+        assigned = [
+            person["login"]
+            for person in current["assignees"]
+            if person["login"].lower() != author
+            and person.get("type") != "Bot"
+            and not person["login"].lower().endswith(("[bot]", "-bot"))
+        ]
+        if not assigned:
             eligible = self.eligible_chauffeurs()
-            owner = next((login for login in plan["reviewers"] if login.lower() in eligible), None)
+            owner = next(
+                (login for login in config["chauffeurs"] if login.lower() in eligible and login.lower() != author), None
+            )
             if owner is None:
-                raise ValueError("No eligible non-author reviewer can replace the existing assignee.")
+                raise ValueError("No eligible non-author shepherd can replace the existing assignee.")
             self.assign(current["number"], owner)
             current = self.pull(current["number"])
             if current["head"]["sha"] != pr["head"]["sha"]:
                 raise RuntimeError("PR changed during assignee replacement; cleanup deferred.")
+            assigned = [owner]
             pr["assignees"] = current["assignees"]
-            plan = participant_plan(current, record["review_files"], reviews, config, workload, plan)
-        if plan["uncovered_areas"]:
-            raise ValueError("The dedicated reviewers do not cover every changed ownership area.")
-        record["participants"] = plan
-        save()
-        requested = {item["login"] for item in current["requested_reviewers"]}
+        previous = record.get("participants", {})
+        shepherd = previous.get("shepherd") if previous.get("shepherd") in assigned else assigned[0]
+        reviews = self.listing(f"{self.root}/pulls/{current['number']}/reviews")
         completed = {}
         for review_ in reviews:
             user = review_.get("user") or {}
             if user.get("type") == "User" and review_["state"] != "PENDING":
-                completed[user["login"]] = review_["state"]
-        active = bool(current["assignees"] or record.get("enrolled_at"))
-        desired = set(plan["reviewers"]) if active else set(plan["reviewers"]) & requested
-        missing = sorted(
-            login
-            for login in desired - requested
-            if completed.get(login) not in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
-        )
-        extra = sorted(requested - desired)
-        target = (requested & desired) | set(missing)
-        if missing or extra:
+                completed[user["login"].lower()] = review_["state"]
+        requested = {person["login"].lower() for person in current["requested_reviewers"]}
+        missing = []
+        if shepherd.lower() not in requested and completed.get(shepherd.lower()) not in {
+            "APPROVED",
+            "CHANGES_REQUESTED",
+            "COMMENTED",
+        }:
+            missing = [shepherd]
             self.graphql(
                 """mutation($pull:ID!,$reviewers:[String!]!) {
-                  requestReviewsByLogin(input:{pullRequestId:$pull,userLogins:$reviewers,botLogins:[],union:false}) {
+                  requestReviewsByLogin(input:{pullRequestId:$pull,userLogins:$reviewers,botLogins:[],union:true}) {
                     pullRequest { id }
                   }
                 }""",
                 write=True,
                 use_project_token=False,
                 pull=current["node_id"],
-                reviewers=sorted(target),
+                reviewers=missing,
             )
             verified = self.pull(current["number"])
             if verified["head"]["sha"] != current["head"]["sha"] or verified["assignees"] != current["assignees"]:
-                raise RuntimeError("PR changed during reviewer cleanup; assignees preserved.")
-            requested = {item["login"] for item in verified["requested_reviewers"]}
-            if requested != target:
-                raise RuntimeError("GitHub has not confirmed reviewer cleanup; assignees preserved.")
-        removed = [item["login"] for item in current["assignees"] if item["login"] != plan["shepherd"]]
-        if removed and plan["shepherd"]:
+                raise RuntimeError("PR changed during reviewer update; assignees preserved.")
+            confirmed = {person["login"].lower() for person in verified["requested_reviewers"]}
+            if shepherd.lower() not in confirmed:
+                raise RuntimeError("GitHub has not confirmed the shepherd review request; assignees preserved.")
+            current = verified
+        removed = [person["login"] for person in current["assignees"] if person["login"] != shepherd]
+        if removed:
             response = self.request(
                 f"{self.root}/issues/{current['number']}/assignees", "DELETE", {"assignees": removed}
             )
             current["assignees"] = response["assignees"]
-            if [item["login"] for item in current["assignees"]] != [plan["shepherd"]]:
+            if [person["login"] for person in current["assignees"]] != [shepherd]:
                 raise RuntimeError("Assignees changed during cleanup; verify the remaining shepherd.")
+        human = {
+            person["login"]
+            for person in current["requested_reviewers"]
+            if person["login"].lower() not in {author, shepherd.lower()}
+            and person.get("type") != "Bot"
+            and not person["login"].lower().endswith(("[bot]", "-bot"))
+        }
+        human.update(
+            login
+            for login in previous.get("human_reviewers", [])
+            if completed.get(login.lower()) in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
+        )
+        human = sorted(login for login in human if login.lower() not in {author, shepherd.lower()})
+        plan = {
+            "policy": "shepherd-only",
+            "shepherd": shepherd,
+            "reviewers": [shepherd, *human],
+            "human_reviewers": human,
+        }
         record["participants"] = plan
-        record["participants_key"] = participant_key(current, config, record)
+        record["participants_key"] = participant_key(current, record)
         record.pop("participants_retry_at", None)
         pr["assignees"] = current["assignees"]
-        pr["requested_reviewers"] = [{"login": login} for login in sorted(requested - set(extra))]
-        return {**plan, "requested": missing, "removed_reviewers": extra}
+        pr["requested_reviewers"] = current["requested_reviewers"]
+        save()
+        return {**plan, "requested": missing}
 
     def brief(self, pr: dict, body: str) -> None:
         comments = self.listing(f"{self.root}/issues/{pr['number']}/comments")
@@ -1199,7 +1132,7 @@ class GitHub:
             if pr["state"] == "open"
             and not pr["draft"]
             and participants.get("shepherd") in {person["login"] for person in pr["assignees"]}
-            and record.get("participants_key") == participant_key(pr, config, record)
+            and participants.get("policy") == "shepherd-only"
             else []
         )
         values["Dedicated reviewers"] = {"text": ", ".join(dedicated)} if dedicated else None
@@ -2255,31 +2188,22 @@ def reconcile(
     summary["inventory_tracked"] = sum(
         bool(record.get("item_id")) and not record.get("enrolled_at") for record in records.values()
     )
-    workload = {}
-    for pr in pulls:
-        if pr["draft"]:
-            continue
-        for reviewer in pr.get("requested_reviewers", []):
-            login = reviewer["login"].lower()
-            workload[login] = workload.get(login, 0) + 1
     participant_updates = []
     candidates = sorted(scoped, key=lambda pr: (len(pr["assignees"]) <= 1, not bool(pr["assignees"]), pr["number"]))
     for pr in candidates:
         record = records[pr["number"]]
-        selected = {login.lower() for login in record.get("participants", {}).get("reviewers", [])}
-        requested = {item["login"].lower() for item in pr.get("requested_reviewers", [])}
-        human_ready = record.get("participants_key") == participant_key(pr, config, record) and requested <= selected
+        human_ready = record.get("participants_key") == participant_key(pr, record)
         if (
             not apply
             or pr["draft"]
             or len(participant_updates) >= 2
             or (record.get("participants_retry_at") and timestamp(record["participants_retry_at"]) > now)
-            or not (pr["assignees"] or requested)
+            or not pr["assignees"]
             or human_ready
         ):
             continue
         try:
-            plan = api.participants(pr, record, config, workload, save=lambda: store.save(pr["number"], record))
+            plan = api.participants(pr, record, config, save=lambda: store.save(pr["number"], record))
             participant_updates.append({"number": pr["number"], **plan})
             if project_ready and record.get("item_id"):
                 api.project(pr, record, config)
@@ -2304,9 +2228,7 @@ def validate_config(config: dict) -> None:
     """Reject incomplete policies before opening state or contacting GitHub."""
     required = set(json.loads(Path(__file__).with_name("lifecycle.json").read_text()))
     if not isinstance(config, dict) or set(config) != required:
-        raise ValueError(
-            "Policy keys must match lifecycle.json, including reviewer_rules; deadlines are fixed at opening plus seven days."
-        )
+        raise ValueError("Policy keys must match lifecycle.json; deadlines are fixed at opening plus seven days.")
     roster = config["chauffeurs"]
     if (
         not isinstance(roster, list)
@@ -2331,38 +2253,6 @@ def validate_config(config: dict) -> None:
         raise ValueError("auto_enroll_backlog must be a boolean.")
     if config["max_work_priority"] not in PRIORITIES:
         raise ValueError(f"max_work_priority must be one of {PRIORITIES}.")
-    core = config["required_core_review"]
-    if not isinstance(core, dict) or set(core) != {"branches", "reviewers"} or not isinstance(core["branches"], str):
-        raise ValueError("required_core_review must define a branch regex and approved core reviewers.")
-    try:
-        re.compile(core["branches"])
-    except re.error as error:
-        raise ValueError("Invalid required_core_review branch expression.") from error
-    if (
-        not isinstance(core["reviewers"], list)
-        or any(
-            not isinstance(login, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", login)
-            for login in core["reviewers"]
-        )
-        or len({login.lower() for login in core["reviewers"]}) < 2
-    ):
-        raise ValueError("At least two approved core-reviewer logins are required.")
-    rules = config["reviewer_rules"]
-    if not isinstance(rules, list) or not rules:
-        raise ValueError("reviewer_rules must start with at least four fallback maintainers.")
-    for row in rules:
-        if not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str) or not isinstance(row[1], list):
-            raise ValueError("Each reviewer rule must contain a path regex and a list of GitHub logins.")
-        try:
-            re.compile(row[0])
-        except re.error as error:
-            raise ValueError(f"Invalid reviewer path expression: {row[0]}") from error
-        if any(
-            not isinstance(login, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", login) for login in row[1]
-        ):
-            raise ValueError("Reviewer rules must contain individual GitHub logins.")
-    if rules[0][0] != "^" or len({login.lower() for login in rules[0][1]}) < 4:
-        raise ValueError("reviewer_rules must start with at least four fallback maintainers.")
     confidence = config["minimum_confidence"]
     if type(confidence) not in (float, int) or not 0 <= confidence <= 1:
         raise ValueError("minimum_confidence must be between zero and one.")
