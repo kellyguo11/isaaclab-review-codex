@@ -5,12 +5,18 @@ It shares the GitHub App and inference clients. Keep its checkout, environment,
 database, and restart cycle separate from the running reviewer.
 
 The organization board is [Isaac Lab PR Queue](https://github.com/orgs/isaac-sim/projects/21).
+Saved views include [High priority](https://github.com/orgs/isaac-sim/projects/21/views/2)
+and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3).
 
 ## Policy
 
 - PRs opened after the persisted launch boundary enter automatically. Earlier
   PRs enter gradually: **two admissions and at most two assignment attempts per
   UTC day** by default. Restarts and deployments preserve both budgets.
+- Existing backlog is also added to the Project as a tracking inventory, at
+  most ten new rows per full pass, with already-assigned PRs shown first. This
+  does not assign people, enroll active work, or start deadlines. It lets
+  maintainers prioritize directly in the board before admitting work.
 - New, unassigned PRs use a **10-second assignment poll**. Assignment runs before
   backlog size scans, classification, or Project updates. It does not wait for
   inference or an available effort slot. Prefer someone within effort capacity;
@@ -88,13 +94,15 @@ policy; this cutoff controls the lifecycle queue and advisory triage.
 If Project reads fail, new PR ownership continues while active backlog work and
 lifecycle triage pause until authoritative priorities can be read again.
 
-For a PR not yet on the board, add a confirmed `priority:P0` or `priority:P1`
-label to prioritize backlog intake. An enrollment label does not bypass the
+Backlog rows without a Deadline have not entered active work. Set their Priority
+to P0 or P1 in the board to select them for the paced intake. For a PR not yet
+imported, a confirmed `priority:P0` or `priority:P1` label seeds that choice.
+An enrollment label does not bypass the
 cutoff or daily limits. Missing confirmed priority starts at P2; conflicting
 confirmed labels defer intake until corrected. A model's proposed P0 is not a
 confirmed P0.
 
-Once enrolled, **the Project's Priority field is authoritative**. Board changes
+Once a PR appears in the inventory, **the Project's Priority field is authoritative**. Board changes
 are read before selecting work on the next full tracking pass, normally within
 a minute. The worker does not overwrite human edits or mirror later label edits
 into the board. Clearing Priority defers work until it is rated again. Original

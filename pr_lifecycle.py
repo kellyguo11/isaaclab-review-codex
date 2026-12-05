@@ -686,7 +686,9 @@ class GitHub:
                 item=item_id,
             )
         current = {value["field"]["id"]: value for value in item["fieldValues"]["nodes"] if "field" in value}
-        values = {"Deadline": {"date": deadline(record, config).date().isoformat()}}
+        values = (
+            {"Deadline": {"date": deadline(record, config).date().isoformat()}} if record.get("enrolled_at") else {}
+        )
         priority = self.fields["Priority"]
         option = current.get(priority["id"], {}).get("optionId")
         selected = next((value["name"] for value in priority["options"] if value["id"] == option), None)
@@ -1304,6 +1306,21 @@ def reconcile(
             key=queue_order,
         )[: max(0, backlog_limit_today - backlog_admissions)]
     }
+    inventory_enabled = apply and project_ready and backlog_limit == 0
+    waiting_inventory = [
+        pr
+        for pr in scoped
+        if inventory_enabled
+        and timestamp(pr["created_at"]) < launch
+        and not records[pr["number"]].get("enrolled_at")
+        and not records[pr["number"]].get("item_id")
+    ]
+    inventory_candidates = {
+        pr["number"]
+        for pr in sorted(waiting_inventory, key=lambda pr: (not bool(pr["assignees"]), pr["created_at"], pr["number"]))[
+            :10
+        ]
+    }
     workflow_pulls = [
         pr
         for pr in pulls
@@ -1312,6 +1329,8 @@ def reconcile(
             records[pr["number"]].get("enrolled_at")
             or timestamp(pr["created_at"]) >= launch
             or pr["number"] in backlog_candidates
+            or records[pr["number"]].get("item_id")
+            or pr["number"] in inventory_candidates
         )
     ]
     try:
@@ -1421,16 +1440,17 @@ def reconcile(
         if (
             (only_prs and number not in only_prs)
             or number in open_numbers
-            or not record.get("enrolled_at")
+            or not (record.get("enrolled_at") or record.get("item_id"))
             or record.get("closed")
         ):
             continue
         try:
             current = api.pull(number)
             if current["state"] != "open" and apply:
-                deadline(record, config)
-                labels = {item["name"] for item in current["labels"]}
-                api.set_labels(current, set(), labels & {"overdue", "lifecycle:queued"})
+                if record.get("enrolled_at"):
+                    deadline(record, config)
+                    labels = {item["name"] for item in current["labels"]}
+                    api.set_labels(current, set(), labels & {"overdue", "lifecycle:queued"})
                 if project_ready:
                     api.project(current, record, config)
                     record["closed"] = True
@@ -1679,6 +1699,28 @@ def reconcile(
             result["error"] = str(error)
             summary["errors"].append(f"#{number}: {error}")
         summary["items"].append(result)
+    # Visibility does not enroll work, start a deadline, consume intake, or assign an owner.
+    inventory_added = 0
+    if inventory_enabled:
+        for pr in scoped:
+            number = pr["number"]
+            record = records[number]
+            if record.get("enrolled_at") or pr["state"] != "open":
+                continue
+            if not record.get("item_id") and number not in inventory_candidates:
+                continue
+            created = not record.get("item_id")
+            try:
+                record["closed"] = False
+                api.project(pr, record, config)
+                inventory_added += int(created)
+            except (RuntimeError, ValueError) as error:
+                summary["errors"].append(f"#{number} backlog tracking: {error}")
+            store.save(number, record)
+    summary["inventory_added"] = inventory_added
+    summary["inventory_tracked"] = sum(
+        bool(record.get("item_id")) and not record.get("enrolled_at") for record in records.values()
+    )
     summary["backlog_admissions_today"] = backlog_admissions
     summary["backlog_assignment_attempts_today"] = backlog_assignments
     summary["assignment_attempts"] = summary["new_pr_assignment_attempts"] + (

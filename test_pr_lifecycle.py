@@ -69,6 +69,8 @@ class FakeGitHub:
         pass
 
     def priority(self, pr, record):
+        if pr["number"] in self.projects:
+            return self.projects[pr["number"]]["priority"]
         return record.get("priority") if record.get("priority_initialized") else lifecycle.seed_priority(pr)
 
     def open_pulls(self):
@@ -138,10 +140,14 @@ class FakeGitHub:
 
     def project(self, pr, record, config):
         self.writes.append(("project", pr["number"]))
+        record.setdefault("item_id", f"ITEM_{pr['number']}")
+        record.setdefault("priority", lifecycle.seed_priority(pr))
+        record["priority_initialized"] = True
         self.projects[pr["number"]] = {
             "state": pr["state"],
-            "enrolled_at": record["enrolled_at"],
-            "deadline_at": record["deadline_at"],
+            "enrolled_at": record.get("enrolled_at"),
+            "deadline_at": record.get("deadline_at"),
+            "priority": record["priority"],
         }
 
 
@@ -175,7 +181,7 @@ def test_controlled_backlog_admission_persistent_deadline_and_closure(queue):
     assert not first["errors"]
     assert api.assignments == [(2, "Alice")]
     assert not queue[1].pull(1).get("enrolled_at")
-    assert 1 not in api.projects
+    assert api.projects[1]["deadline_at"] is None
 
     api.pulls[1]["labels"].append({"name": "lifecycle:enroll"})
     admission = NOW + dt.timedelta(days=1)
@@ -573,6 +579,37 @@ def test_backlog_intake_and_assignments_are_paced_across_polls_restarts_and_days
         assert lifecycle.timestamp(restarted.pull(3)["enrolled_at"]) == tomorrow
 
 
+def test_backlog_inventory_can_be_prioritized_without_bulk_assignment_or_deadlines(queue):
+    queue[0].update(max_work_priority="P1", auto_enroll_backlog=True)
+    api = FakeGitHub([pull(number, old=True) for number in range(1, 16)])
+    run(api, queue, full_reconciliation=False)
+    assert not api.projects
+    result = run(api, queue)
+    assert not result["errors"]
+    assert len(api.projects) == 10
+    assert not api.assignments
+    assert not queue[1].meta("backlog-admissions:2026-11-30")
+    assert all(not queue[1].pull(number).get("enrolled_at") for number in api.projects)
+    assert all(item["deadline_at"] is None for item in api.projects.values())
+    run(api, queue)
+    assert len(api.projects) == 15
+    api.projects[1]["priority"] = "P1"
+    result = run(api, queue)
+    assert not result["errors"]
+    assert api.assignments == [(1, "Alice")]
+    assert result["backlog_admissions_today"] == 1
+    assert api.projects[1]["deadline_at"] == "2026-12-07T12:00:00+00:00"
+    assert all(not api.pulls[number]["labels"] for number in range(2, 16))
+    api.pulls[2]["labels"].append({"name": "overdue"})
+    api.pulls[2]["state"] = "closed"
+    run(api, queue)
+    assert api.projects[2]["state"] == "closed"
+    assert label_names(api, 2) == {"overdue"}
+    api.pulls[2]["state"] = "open"
+    run(api, queue)
+    assert api.projects[2]["state"] == "open" and api.projects[2]["deadline_at"] is None
+
+
 def test_priority_cutoff_gates_backlog_recovery_and_triage_but_keeps_new_pr_ownership(queue, monkeypatch):
     config, state = queue
     config.update(max_work_priority="P1", auto_enroll_backlog=True, backlog_prs_per_day=10, max_active_weight=100)
@@ -635,28 +672,28 @@ def test_board_priority_edits_control_work_without_resetting_deadline_or_being_o
         return {}
 
     monkeypatch.setattr(lifecycle, "triage_update", triage)
-    assert not run(api, queue)["errors"]
+    assert not run(api, queue, only_prs={1})["errors"]
     assert len(api.assignments) == 1
     record = queue[1].pull(1)
     original_deadline = record["deadline_at"]
     api.field_values["Priority"]["optionId"] = "P3"
     api.pulls[1]["assignees"] = []
-    preview = run(api, queue, apply=False)
+    preview = run(api, queue, apply=False, only_prs={1})
     assert preview["items"][0]["priority"] == "P3" and preview["items"][0]["priority_deferred"]
     assert len(api.assignments) == 1
-    result = run(api, queue, llm=True, now=NOW + dt.timedelta(minutes=1))
+    result = run(api, queue, only_prs={1}, llm=True, now=NOW + dt.timedelta(minutes=1))
     assert not result["errors"]
     assert result["items"][0]["priority"] == "P3" and result["items"][0]["priority_deferred"]
     assert not triaged and len(api.assignments) == 1
     assert api.field_values["Priority"]["optionId"] == "P3"
     api.field_values["Priority"]["optionId"] = "P0"
-    assert not run(api, queue, llm=True, now=NOW + dt.timedelta(minutes=2))["errors"]
+    assert not run(api, queue, only_prs={1}, llm=True, now=NOW + dt.timedelta(minutes=2))["errors"]
     assert triaged == [1] and len(api.assignments) == 2
     assert queue[1].pull(1)["priority"] == "P0"
     # Clearing the board priority defers work until a human prioritizes it again.
     del api.field_values["Priority"]
     api.pulls[1]["assignees"] = []
-    assert not run(api, queue, llm=True, now=NOW + dt.timedelta(minutes=3))["errors"]
+    assert not run(api, queue, only_prs={1}, llm=True, now=NOW + dt.timedelta(minutes=3))["errors"]
     assert len(api.assignments) == 2 and triaged == [1]
     assert "Priority" not in api.field_values
     assert queue[1].pull(1)["priority"] is None
@@ -948,7 +985,10 @@ def test_project_has_one_fixed_deadline_across_policy_changes_and_reopening(queu
     api = ProjectGitHub([])
     api.adapter.check_project()
     pr = pull(1, labels=("priority:P1", "priority:proposed:P0"))
-    record = {"item_id": "ITEM", "enrolled_at": NOW.isoformat()}
+    record = {"item_id": "ITEM"}
+    api.project(pr, record, queue[0])
+    assert "Deadline" not in api.field_values and "deadline_at" not in record
+    record["enrolled_at"] = NOW.isoformat()
     api.project(pr, record, queue[0])
     assert api.field_values == {
         "Deadline": {"field": {"id": "Deadline"}, "date": "2026-12-07"},
