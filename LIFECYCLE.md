@@ -51,9 +51,9 @@ and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3).
   Project date fields. Release milestones remain entirely human-controlled.
 - The model proposes classification, priority, effort, and disposition. It cannot
   select people, confirm priority, close, approve, merge, or execute PR content.
-  Before backlog admission, confirm priority through exactly one `priority:P0`
-  through `priority:P3` label. This seeds the Project's Priority field; once an
-  item is enrolled, edit Priority in the Project. `priority:proposed:*` remains
+  Confirm priority in the Project's Priority field. Before a PR is imported,
+  exactly one `priority:P0` through `priority:P3` label seeds that field.
+  Once the row exists, edit Priority in the Project. `priority:proposed:*` remains
   advisory and never promotes work past the cutoff.
   Backend-independent work may receive `backend:agnostic`; uncertain impact uses
   `backend:needs-triage`. Prompt, vocabulary, and model changes invalidate advisory caches.
