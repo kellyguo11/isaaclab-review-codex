@@ -189,6 +189,8 @@ def compact_labels(pr: dict, record: dict, config: dict, proposal: dict | None =
     if not inferred_areas:
         legacy = {value for name, value in aliases.items() if name in labels and value in config["areas"]}
         inferred_areas = sorted(legacy, key=lambda value: (value in {"docs", "ci", "core"}, value))[:2]
+    if not inferred_areas:
+        inferred_areas = [name.split(":", 1)[-1] for name in record.get("owned_axes", {}).get("area", [])]
     backend_mentions = [name for name in config["backends"] if re.search(r"\b" + re.escape(name) + r"\b", title)]
     inferred_backends = backend_mentions or [
         name for name, pattern in config["backends"].items() if any(re.search(pattern, path) for path in paths)
@@ -217,6 +219,8 @@ def compact_labels(pr: dict, record: dict, config: dict, proposal: dict | None =
     inferred_type = verbs[prefix[1]] if prefix else None
     if not inferred_type:
         inferred_type = "bug" if "bug" in labels else "feature" if "enhancement" in labels else None
+    if not inferred_type and record.get("owned_axes", {}).get("type"):
+        inferred_type = record["owned_axes"]["type"][0].split(":", 1)[-1]
     if not inferred_type and paths and all(re.search(config["areas"].get("docs", "^docs/"), path) for path in paths):
         inferred_type = "docs"
     inferred = {"type": [inferred_type] if inferred_type else [], "area": inferred_areas, "backend": inferred_backends}

@@ -1227,9 +1227,16 @@ def test_backlog_gets_short_context_labels_without_admission_or_file_fetches(que
         ),
     )
     pr["title"] = "Add a teleoperation camera"
-    api = PassiveGitHub([pr])
+    unspecified = pull(2, old=True, labels=("enhancement", "isaac-mimic"))
+    unspecified["title"] = "Integration"
+    api = PassiveGitHub([pr, unspecified])
     assert not run(api, queue)["errors"]
     assert label_names(api, 1) == {"feature", "teleop", "sensors", "overdue", "ci:run-docker"}
+    assert label_names(api, 2) == {"feature", "mimic", "overdue"}
+    api.writes.clear()
+    assert not run(api, queue)["errors"]
+    assert label_names(api, 2) == {"feature", "mimic", "overdue"}
+    assert not any(write[0] == "labels" for write in api.writes)
     assert not api.assignments and not queue[1].allocations()
     assert not queue[1].pull(1).get("enrolled_at")
     assert queue[1].meta("backlog-admissions:2026-11-30") is None
