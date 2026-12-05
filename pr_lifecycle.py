@@ -63,12 +63,10 @@ def timestamp(value: str) -> dt.datetime:
     return parsed.astimezone(UTC)
 
 
-def deadline(record: dict, config: dict) -> dt.datetime:
-    """Freeze the resolution deadline on enrollment, including migration of older records."""
-    if not record.get("deadline_at"):
-        record["deadline_at"] = (
-            timestamp(record["enrolled_at"]) + dt.timedelta(days=config["overdue_days"])
-        ).isoformat()
+def deadline(pr: dict, record: dict) -> dt.datetime:
+    """Keep every PR's resolution target seven days after its original opening."""
+    record["deadline_at"] = (timestamp(pr["created_at"]) + dt.timedelta(days=7)).isoformat()
+    record["deadline_basis"] = "opening"
     return timestamp(record["deadline_at"])
 
 
@@ -120,11 +118,108 @@ def project_plan(repository: str) -> dict:
     return {
         "title": "Isaac Lab PR Queue",
         "repository": repository,
-        "columns": ["Title", "Assignees", "Priority", "Status", "Deadline", "Overdue"],
+        "columns": ["Title", "Assignees", "Reviewers", "Priority", "Status", "Deadline", "Overdue"],
         "priority_options": list(PRIORITIES),
         "status_options": list(STATUSES),
         "deadline_field": {"name": "Deadline", "type": "DATE"},
     }
+
+
+def participant_plan(
+    pr: dict, files: list[str], reviews: list[dict], config: dict, workload: dict, previous: dict | None = None
+) -> dict:
+    """Separate shepherding from review and cover the changed ownership areas."""
+    author = pr["user"]["login"].lower()
+    groups = set()
+    for path in files:
+        owners = []
+        specific = False
+        for pattern, candidates in config["reviewer_rules"]:
+            if re.search(pattern, path):
+                owners = candidates
+                specific = pattern != "^"
+        group = frozenset(login for login in owners if login.lower() != author)
+        if group and specific:
+            groups.add(group)
+    if not groups:
+        groups.add(frozenset(login for login in config["reviewer_rules"][0][1] if login.lower() != author))
+    candidates = set().union(*groups)
+    candidates = {login for login in candidates if login.lower() != author}
+    assigned = [
+        item["login"]
+        for item in pr["assignees"]
+        if item["login"].lower() != author
+        and item.get("type") != "Bot"
+        and not item["login"].lower().endswith(("[bot]", "-bot"))
+    ]
+    requested = {item["login"].lower() for item in pr.get("requested_reviewers", [])}
+    latest = {}
+    for review_ in reviews:
+        login = (review_.get("user") or {}).get("login")
+        if (
+            login
+            and review_.get("user", {}).get("type") != "Bot"
+            and review_["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+        ):
+            latest[login] = review_["state"]
+    shepherd = max(
+        assigned,
+        key=lambda login: (latest.get(login) != "CHANGES_REQUESTED", sum(login in group for group in groups)),
+        default=None,
+    )
+    moved = list(dict.fromkeys([*(previous or {}).get("moved_assignees", []), *assigned]))
+    moved = [login for login in moved if login != shepherd and login.lower() != author]
+    reviewers = list(moved)
+    reviewers.extend(
+        login
+        for login, state in latest.items()
+        if state == "CHANGES_REQUESTED"
+        and login.lower() != author
+        and login != shepherd
+        and login not in reviewers
+        and not login.lower().endswith(("[bot]", "-bot"))
+    )
+    candidates.discard(shepherd)
+    uncovered = [group for group in groups if not group.intersection(reviewers)]
+    if any(group == {shepherd} for group in uncovered):
+        candidates.add(shepherd)
+    if len(candidates | set(reviewers)) < 2:
+        candidates.update(
+            login for login in config["reviewer_rules"][0][1] if login.lower() != author and login != shepherd
+        )
+    while candidates - set(reviewers) and (len(reviewers) < 2 or uncovered):
+        login = min(
+            candidates - set(reviewers),
+            key=lambda value: (
+                -sum(value in group for group in uncovered),
+                value.lower() not in requested,
+                workload.get(value.lower(), 0),
+                value.lower(),
+            ),
+        )
+        reviewers.append(login)
+        uncovered = [group for group in uncovered if login not in group]
+    return {
+        "shepherd": shepherd,
+        "reviewers": reviewers,
+        "moved_assignees": moved,
+        "specialized": len(reviewers) > 2,
+        "uncovered_areas": [sorted(group) for group in uncovered],
+    }
+
+
+def participant_key(pr: dict, config: dict) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            [
+                pr["head"]["sha"],
+                pr.get("base", {}).get("ref"),
+                sorted(item["login"].lower() for item in pr["assignees"]),
+                config["reviewer_rules"],
+            ],
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
 
 
 class Store:
@@ -216,10 +311,12 @@ class GitHub:
         project_id: str | None,
         *,
         project_provider: bot.GitHubAppTokenProvider | None = None,
+        team_provider: bot.GitHubAppTokenProvider | None = None,
     ):
         self.repository = repository
         self.provider = provider
         self.project_provider = project_provider or provider
+        self.team_provider = team_provider or provider
         self.root = f"/repos/{repository}"
         self.project_id = project_id
         self.fields: dict[str, Any] = {}
@@ -229,13 +326,28 @@ class GitHub:
         self.project_fields_checked = 0.0
         self.project_items: dict[str, dict | None] = {}
         self.enabled_workflows: list[str] = []
+        self.assignment_poll = None
+        self.polling_assignments = False
 
-    def request(self, path: str, method: str = "GET", payload: dict | None = None) -> Any:
+    def poll_assignments(self) -> None:
+        """Keep new ownership responsive between requests in a long tracking pass."""
+        if self.assignment_poll is not None and not self.polling_assignments:
+            self.polling_assignments = True
+            try:
+                self.assignment_poll()
+            finally:
+                self.polling_assignments = False
+
+    def request(self, path: str, method: str = "GET", payload: dict | None = None, *, team_review: bool = False) -> Any:
+        if method == "GET":
+            self.poll_assignments()
+        provider = self.team_provider if team_review else self.provider
         return review._github_json(
-            path, self.provider.get_token(write=method != "GET"), method, payload, **GITHUB_REQUEST_OPTIONS
+            path, provider.get_token(write=method != "GET"), method, payload, **GITHUB_REQUEST_OPTIONS
         )
 
     def listing(self, path: str) -> list[dict]:
+        self.poll_assignments()
         return review._github_paginate(path, self.provider.get_token(write=False), **GITHUB_REQUEST_OPTIONS)
 
     def eligible_chauffeurs(self) -> set[str]:
@@ -246,6 +358,7 @@ class GitHub:
         return self.assignees
 
     def graphql(self, query: str, *, write: bool = False, use_project_token: bool = True, **variables: Any) -> dict:
+        self.poll_assignments()
         provider = self.project_provider if use_project_token else self.provider
         response = review._request_json(
             "https://api.github.com/graphql",
@@ -367,6 +480,76 @@ class GitHub:
             self.assignees.discard(login.lower())
             raise AssignmentRefused(f"GitHub refused assignment to {login}; check repository access.")
         return response
+
+    def participants(self, pr: dict, record: dict, config: dict, workload: dict, *, save) -> dict:
+        """Request the selected reviewers before releasing redundant assignees."""
+        current = self.pull(pr["number"])
+        if current["state"] != "open":
+            return {}
+        if current["head"]["sha"] != pr["head"]["sha"] or current["assignees"] != pr["assignees"]:
+            raise RuntimeError("PR head or assignees changed; participant cleanup deferred.")
+        if record.get("review_files_head") != current["head"]["sha"]:
+            files = self.files(current["number"])
+            if len(files) >= 3000:
+                raise ValueError("Changed-file list may be truncated; choose reviewers manually.")
+            record["review_files"] = [item["filename"] for item in files]
+            record["review_files_head"] = current["head"]["sha"]
+        reviews = self.listing(f"{self.root}/pulls/{current['number']}/reviews")
+        plan = participant_plan(current, record["review_files"], reviews, config, workload, record.get("participants"))
+        if plan["uncovered_areas"]:
+            raise ValueError("No independent reviewer covers every changed ownership area.")
+        record["participants"] = plan
+        save()
+        requested = {item["login"] for item in current["requested_reviewers"]}
+        completed = {}
+        for review_ in reviews:
+            user = review_.get("user") or {}
+            if user.get("type") == "User" and review_["state"] != "PENDING":
+                completed[user["login"]] = review_["state"]
+        active = bool(current["assignees"] or record.get("enrolled_at"))
+        desired = set(plan["reviewers"]) if active else set(plan["reviewers"]) & requested
+        missing = sorted(
+            login
+            for login in desired - requested
+            if completed.get(login) not in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
+        )
+        if missing:
+            response = self.request(
+                f"{self.root}/pulls/{current['number']}/requested_reviewers", "POST", {"reviewers": missing}
+            )
+            requested = {item["login"] for item in response["requested_reviewers"]}
+            if not set(missing) <= requested:
+                raise RuntimeError("GitHub did not confirm every requested reviewer; assignees preserved.")
+        teams = [item["slug"] for item in current["requested_teams"] if item["slug"] == "isaac-lab-core-team"]
+        extra = sorted(requested - desired)
+        for offset in range(0, max(len(extra), int(bool(teams))), 5):
+            self.request(
+                f"{self.root}/pulls/{current['number']}/requested_reviewers",
+                "DELETE",
+                {"reviewers": extra[offset : offset + 5], "team_reviewers": teams if offset == 0 else []},
+                team_review=bool(teams and offset == 0),
+            )
+        if extra or teams:
+            verified = self.pull(current["number"])
+            if verified["head"]["sha"] != current["head"]["sha"] or verified["assignees"] != current["assignees"]:
+                raise RuntimeError("PR changed during reviewer cleanup; assignees preserved.")
+            requested = {item["login"] for item in verified["requested_reviewers"]}
+            if requested - desired or any(team["slug"] in teams for team in verified["requested_teams"]):
+                raise RuntimeError("GitHub has not confirmed reviewer cleanup; assignees preserved.")
+        removed = [item["login"] for item in current["assignees"] if item["login"] != plan["shepherd"]]
+        if removed and plan["shepherd"]:
+            response = self.request(
+                f"{self.root}/issues/{current['number']}/assignees", "DELETE", {"assignees": removed}
+            )
+            current["assignees"] = response["assignees"]
+            if [item["login"] for item in current["assignees"]] != [plan["shepherd"]]:
+                raise RuntimeError("Assignees changed during cleanup; verify the remaining shepherd.")
+        record["participants"] = plan
+        record["participants_key"] = participant_key(current, config)
+        pr["assignees"] = current["assignees"]
+        pr["requested_reviewers"] = [{"login": login} for login in sorted(requested - set(extra))]
+        pr["requested_teams"] = [item for item in current["requested_teams"] if item["slug"] not in teams]
+        return {**plan, "requested": missing, "removed_reviewers": extra, "removed_teams": teams}
 
     def brief(self, pr: dict, body: str) -> None:
         comments = self.listing(f"{self.root}/issues/{pr['number']}/comments")
@@ -599,6 +782,13 @@ class GitHub:
                 if "id" in field
             ]
             columns = list(current or visible)
+            if self.fields["Reviewers"]["id"] not in columns:
+                position = (
+                    columns.index(self.fields["Assignees"]["id"]) + 1
+                    if self.fields["Assignees"]["id"] in columns
+                    else 1
+                )
+                columns.insert(position, self.fields["Reviewers"]["id"])
             if self.fields["Overdue"]["id"] not in columns:
                 columns.append(self.fields["Overdue"]["id"])
             filter_ = "is:open overdue:Overdue" if candidate["id"] == overdue_view["id"] else candidate["filter"]
@@ -643,6 +833,8 @@ class GitHub:
         self.fields = {item["name"]: item for item in node["fields"]["nodes"] if "name" in item}
         if self.fields.get("Deadline", {}).get("dataType") != "DATE":
             raise ValueError("Project needs a date field named Deadline.")
+        if self.fields.get("Reviewers", {}).get("dataType") != "REVIEWERS":
+            raise ValueError("Project needs GitHub's native Reviewers field.")
         available = {item["name"] for item in self.fields.get("Status", {}).get("options", [])}
         if not set(STATUSES) <= available:
             raise ValueError(f"Project Status needs options {STATUSES}.")
@@ -734,10 +926,8 @@ class GitHub:
                 item=item_id,
             )
         current = {value["field"]["id"]: value for value in item["fieldValues"]["nodes"] if "field" in value}
-        values = (
-            {"Deadline": {"date": deadline(record, config).date().isoformat()}} if record.get("enrolled_at") else {}
-        )
-        overdue = record.get("overdue") and record.get("enrolled_at") and pr["state"] == "open"
+        values = {"Deadline": {"date": deadline(pr, record).date().isoformat()}}
+        overdue = record.get("overdue") and pr["state"] == "open"
         values["Overdue"] = (
             {
                 "singleSelectOptionId": next(
@@ -1144,7 +1334,7 @@ def assign_new_pulls(
             pr.update(api.pull(number))
             if apply and not record.get("enrolled_at") and pr["state"] == "open":
                 record.update(enrolled_at=pr["created_at"], is_backlog=False)
-                deadline(record, config)
+                deadline(pr, record)
                 store.enroll(number, record, now)
             if apply and pr["state"] == "open" and not pr["assignees"]:
                 pr.update(api.pull(number))
@@ -1511,17 +1701,18 @@ def reconcile(
             (only_prs and number not in only_prs)
             or number in open_numbers
             or not (record.get("enrolled_at") or record.get("item_id"))
-            or record.get("closed")
+            or (record.get("closed") and record.get("deadline_basis") == "opening")
         ):
             continue
         try:
             current = api.pull(number)
             if current["state"] != "open" and apply:
                 record["overdue"] = False
+                deadline(current, record)
+                labels = {item["name"] for item in current["labels"]}
+                api.set_labels(current, set(), labels & {"overdue"})
                 if record.get("enrolled_at"):
-                    deadline(record, config)
-                    labels = {item["name"] for item in current["labels"]}
-                    api.set_labels(current, set(), labels & {"overdue", "lifecycle:queued"})
+                    api.set_labels(current, set(), labels & {"lifecycle:queued"})
                 if project_ready:
                     api.project(current, record, config)
                     record["closed"] = True
@@ -1550,7 +1741,7 @@ def reconcile(
         if admitted and not was_enrolled:
             record["enrolled_at"] = pr["created_at"] if new else now.isoformat()
             record["is_backlog"] = not new
-            deadline(record, config)
+            deadline(pr, record)
             if not new:
                 backlog_admissions += 1
             if apply:
@@ -1726,7 +1917,7 @@ def reconcile(
                 additions.add("lifecycle:queued")
             if pr["assignees"]:
                 removals.update(labels & {"lifecycle:queued"})
-            overdue = now > deadline(record, config)
+            overdue = now > deadline(pr, record)
             if overdue:
                 additions.add("overdue")
             else:
@@ -1771,7 +1962,7 @@ def reconcile(
             result["error"] = str(error)
             summary["errors"].append(f"#{number}: {error}")
         summary["items"].append(result)
-    # Visibility does not enroll work, start a deadline, consume intake, or assign an owner.
+    # Backlog visibility and opening-based deadlines do not consume intake or assign an owner.
     inventory_added = 0
     if inventory_enabled:
         for pr in scoped:
@@ -1784,6 +1975,13 @@ def reconcile(
             created = not record.get("item_id")
             try:
                 record["closed"] = False
+                record["overdue"] = now > deadline(pr, record)
+                labels = {item["name"] for item in pr["labels"]}
+                api.set_labels(
+                    pr,
+                    {"overdue"} - labels if record["overdue"] else set(),
+                    labels & {"overdue"} if not record["overdue"] else set(),
+                )
                 api.project(pr, record, config)
                 inventory_added += int(created)
             except (RuntimeError, ValueError) as error:
@@ -1793,6 +1991,36 @@ def reconcile(
     summary["inventory_tracked"] = sum(
         bool(record.get("item_id")) and not record.get("enrolled_at") for record in records.values()
     )
+    workload = {}
+    for pr in pulls:
+        for reviewer in pr.get("requested_reviewers", []):
+            login = reviewer["login"].lower()
+            workload[login] = workload.get(login, 0) + 1
+    participant_updates = []
+    candidates = sorted(scoped, key=lambda pr: (len(pr["assignees"]) <= 1, not bool(pr["assignees"]), pr["number"]))
+    for pr in candidates:
+        record = records[pr["number"]]
+        selected = {login.lower() for login in record.get("participants", {}).get("reviewers", [])}
+        requested = {item["login"].lower() for item in pr.get("requested_reviewers", [])}
+        if (
+            not apply
+            or len(participant_updates) >= 2
+            or not (pr["assignees"] or requested or pr.get("requested_teams"))
+            or (
+                record.get("participants_key") == participant_key(pr, config)
+                and requested <= selected
+                and not any(team["slug"] == "isaac-lab-core-team" for team in pr.get("requested_teams", []))
+            )
+        ):
+            continue
+        try:
+            plan = api.participants(pr, record, config, workload, save=lambda: store.save(pr["number"], record))
+            participant_updates.append({"number": pr["number"], **plan})
+        except (RuntimeError, ValueError) as error:
+            participant_updates.append({"number": pr["number"], "error": str(error)})
+            summary["errors"].append(f"#{pr['number']} reviewers: {error}")
+        store.save(pr["number"], record)
+    summary["participant_updates"] = participant_updates
     summary["backlog_admissions_today"] = backlog_admissions
     summary["backlog_assignment_attempts_today"] = backlog_assignments
     summary["assignment_attempts"] = summary["new_pr_assignment_attempts"] + (
@@ -1809,7 +2037,7 @@ def validate_config(config: dict) -> None:
     required = set(json.loads(Path(__file__).with_name("lifecycle.json").read_text()))
     if not isinstance(config, dict) or set(config) != required:
         raise ValueError(
-            "Policy keys must match lifecycle.json, including max_work_priority; replace obsolete max_active_prs/max_assignments_per_poll settings."
+            "Policy keys must match lifecycle.json, including reviewer_rules; deadlines are fixed at opening plus seven days."
         )
     roster = config["chauffeurs"]
     if (
@@ -1827,7 +2055,6 @@ def validate_config(config: dict) -> None:
         "max_triages_per_poll",
         "max_model_calls_per_day",
         "fairness_days",
-        "overdue_days",
         "backlog_prs_per_day",
     ):
         if type(config[name]) is not int or config[name] < (0 if name == "backlog_prs_per_day" else 1):
@@ -1836,6 +2063,22 @@ def validate_config(config: dict) -> None:
         raise ValueError("auto_enroll_backlog must be a boolean.")
     if config["max_work_priority"] not in PRIORITIES:
         raise ValueError(f"max_work_priority must be one of {PRIORITIES}.")
+    rules = config["reviewer_rules"]
+    if not isinstance(rules, list) or not rules:
+        raise ValueError("reviewer_rules must start with at least four fallback maintainers.")
+    for row in rules:
+        if not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str) or not isinstance(row[1], list):
+            raise ValueError("Each reviewer rule must contain a path regex and a list of GitHub logins.")
+        try:
+            re.compile(row[0])
+        except re.error as error:
+            raise ValueError(f"Invalid reviewer path expression: {row[0]}") from error
+        if any(
+            not isinstance(login, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", login) for login in row[1]
+        ):
+            raise ValueError("Reviewer rules must contain individual GitHub logins.")
+    if rules[0][0] != "^" or len({login.lower() for login in rules[0][1]}) < 4:
+        raise ValueError("reviewer_rules must start with at least four fallback maintainers.")
     confidence = config["minimum_confidence"]
     if type(confidence) not in (float, int) or not 0 <= confidence <= 1:
         raise ValueError("minimum_confidence must be between zero and one.")
@@ -1918,6 +2161,7 @@ def preflight(api: GitHub, config: dict) -> dict:
         api.check_project(force=True)
         api.provider.get_token(write=True)
         api.project_provider.get_token(write=True)
+        api.team_provider.get_token(write=True)
     except (RuntimeError, ValueError) as error:
         result["errors"].append(str(error))
     try:
@@ -2015,7 +2259,12 @@ def main() -> None:
         if project_id or args.setup_project
         else None
     )
-    api = GitHub(runtime.repository, provider, project_id, project_provider=project_provider)
+    team_provider = bot.GitHubAppTokenProvider(
+        runtime.repository, runtime.client_id, runtime.private_key_path, members=True, timeout_seconds=30
+    )
+    api = GitHub(
+        runtime.repository, provider, project_id, project_provider=project_provider, team_provider=team_provider
+    )
     if args.setup_project:
         print(json.dumps(api.setup_project(), indent=2))
         return
@@ -2037,6 +2286,35 @@ def main() -> None:
                     parser.error("launch time is already persisted; changing it would alter backlog admission")
                 store.set_meta("launch_at", launch_at)
             worker = TriageWorker(runtime, config, args.state) if args.watch and not args.no_llm else None
+            next_assignment_poll = time.monotonic() + args.poll_interval
+            assignment_poll_errors = []
+
+            def poll_assignments_during_tracking():
+                nonlocal next_assignment_poll
+                if time.monotonic() < next_assignment_poll:
+                    return
+                next_assignment_poll = time.monotonic() + args.poll_interval
+                try:
+                    quick = reconcile(
+                        api,
+                        store,
+                        config,
+                        runtime,
+                        now=dt.datetime.now(UTC),
+                        apply=True,
+                        only_prs=set(args.only_pr),
+                        use_llm=False,
+                        full_reconciliation=False,
+                    )
+                    assignment_poll_errors.extend(quick["errors"])
+                    review._progress(
+                        f"New-PR assignment poll: {quick['new_pr_assignment_attempts']} attempts; {len(quick['errors'])} errors."
+                    )
+                except (RuntimeError, ValueError) as error:
+                    assignment_poll_errors.append(f"New PR assignment poll: {error}")
+
+            if args.watch and args.apply:
+                api.assignment_poll = poll_assignments_during_tracking
             last_reconciliation = None
             with contextlib.closing(worker) if worker else contextlib.nullcontext():
                 while True:
@@ -2067,6 +2345,8 @@ def main() -> None:
                             raise
                         result = {"errors": [str(error)], "items": [], "warnings": []}
                     result["warnings"].extend(warnings)
+                    result["errors"].extend(assignment_poll_errors)
+                    assignment_poll_errors.clear()
                     if worker:
                         worker.start(store, result["items"], now)
                     result["triage_running"] = worker.number if worker else None

@@ -41,6 +41,8 @@ def pull(number, *, old=False, author="contributor", lines=50, assignees=(), lab
         "html_url": f"https://github.com/isaac-sim/IsaacLab/pull/{number}",
         "user": {"login": author},
         "assignees": [{"login": name} for name in assignees],
+        "requested_reviewers": [],
+        "requested_teams": [],
         "labels": [{"name": name} for name in labels],
         "additions": lines,
         "deletions": 0,
@@ -61,6 +63,35 @@ class FakeGitHub:
         self.lose_response = False
         self.revision = 0
         self.project_id = "PVT_test"
+        self.root = "/repos/isaac-sim/IsaacLab"
+        self.review_requests = []
+        self.reviews = {}
+
+    participants = lifecycle.GitHub.participants
+
+    def listing(self, path):
+        number = int(path.split("/")[-2])
+        return copy.deepcopy(self.reviews.get(number, []))
+
+    def request(self, path, method="GET", payload=None, **kwargs):
+        number = int(path.split("/")[-2])
+        pr = self.pulls[number]
+        self.review_requests.append((number, method, path, payload))
+        if path.endswith("requested_reviewers"):
+            if method == "POST":
+                pr["requested_reviewers"].extend({"login": login} for login in payload["reviewers"])
+            else:
+                pr["requested_reviewers"] = [
+                    item for item in pr["requested_reviewers"] if item["login"] not in payload["reviewers"]
+                ]
+                pr["requested_teams"] = [
+                    item for item in pr["requested_teams"] if item["slug"] not in payload["team_reviewers"]
+                ]
+        elif path.endswith("assignees") and method == "DELETE":
+            pr["assignees"] = [item for item in pr["assignees"] if item["login"] not in payload["assignees"]]
+        else:
+            raise AssertionError((path, method))
+        return copy.deepcopy(pr)
 
     def check_project(self):
         pass
@@ -158,6 +189,7 @@ def queue(tmp_path):
     config["auto_enroll_backlog"] = False
     config["max_backlog_assignments_per_poll"] = 100
     config["max_work_priority"] = "P3"
+    config["reviewer_rules"] = [["^", ["Alice", "Bob", "Carol", "Dave"]]]
     state = lifecycle.Store(tmp_path / "lifecycle.sqlite3", config["repository"])
     state.set_meta("launch_at", "2026-11-29T12:00:00+00:00")
     yield config, state
@@ -175,22 +207,124 @@ def label_names(api, number):
     return {item["name"] for item in api.pulls[number]["labels"]}
 
 
+def test_participant_cleanup_moves_coassignees_to_two_relevant_reviewers_without_repeated_requests(queue):
+    class BoundedReviewerService(FakeGitHub):
+        def request(self, path, method="GET", payload=None, **kwargs):
+            if method == "DELETE" and len(payload.get("reviewers", [])) > 5:
+                raise RuntimeError("Review cleanup exceeded the server execution budget")
+            return super().request(path, method, payload, **kwargs)
+
+    queue[0]["reviewer_rules"].append(["/sensors/", ["Carol", "Dave"]])
+    api = BoundedReviewerService([pull(1, author="Dave", assignees=("Alice", "Bob"))])
+    api.pulls[1]["requested_reviewers"] = [
+        {"login": login} for login in ("Carol", "Alice", *(f"Unrelated{i}" for i in range(11)))
+    ]
+    api.pulls[1]["requested_teams"] = [{"slug": "isaac-lab-core-team"}]
+    api.reviews[1] = [{"user": {"login": "Carol", "type": "User"}, "state": "APPROVED"}]
+    result = run(api, queue)
+    assert not result["errors"]
+    assert api.pulls[1]["assignees"] == [{"login": "Alice"}]
+    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Bob", "Carol"}
+    assert not api.pulls[1]["requested_teams"]
+    assert api.review_requests[0][1] == "POST" and api.review_requests[-1][2].endswith("assignees")
+    api.reviews[1].append({"user": {"login": "Bob", "type": "User"}, "state": "APPROVED"})
+    api.pulls[1]["requested_reviewers"] = []
+    calls = len(api.review_requests)
+    assert not run(api, queue)["errors"]
+    api.pulls[1]["head"]["sha"] = "next-head"
+    assert not run(api, queue)["errors"]
+    assert len(api.review_requests) == calls
+    assert set(queue[1].pull(1)["participants"]["reviewers"]) == {"Bob", "Carol"}
+
+
+def test_participant_cleanup_keeps_specialists_and_unresolved_reviewers_without_dismissing_reviews(queue):
+    queue[0]["reviewer_rules"].extend([["^camera/", ["Carol"]], ["^physics/", ["Dave"]]])
+    api = FakeGitHub([pull(1, assignees=("Alice", "Bob"))])
+    api.files = lambda number: [{"filename": "camera/a.py"}, {"filename": "physics/b.py"}]
+    api.pulls[1]["requested_reviewers"] = [{"login": "Eve"}, {"login": "Unrelated"}]
+    api.reviews[1] = [
+        {"user": {"login": "Eve", "type": "User"}, "state": "CHANGES_REQUESTED"},
+        {"user": {"login": "robot", "type": "Bot"}, "state": "CHANGES_REQUESTED"},
+    ]
+    assert not run(api, queue)["errors"]
+    plan = queue[1].pull(1)["participants"]
+    assert plan["specialized"] and set(plan["reviewers"]) == {"Bob", "Carol", "Dave", "Eve"}
+    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == set(plan["reviewers"])
+    assert api.reviews[1][0]["state"] == "CHANGES_REQUESTED"
+
+
+def test_lost_review_request_response_preserves_assignees_and_retries_without_duplicate_notifications(queue):
+    class LostResponse(FakeGitHub):
+        lose_review_response = True
+
+        def request(self, path, method="GET", payload=None, **kwargs):
+            response = super().request(path, method, payload, **kwargs)
+            if method == "POST" and self.lose_review_response:
+                self.lose_review_response = False
+                raise RuntimeError("Review request response lost")
+            return response
+
+    api = LostResponse([pull(1, assignees=("Alice", "Bob"))])
+    api.pulls[1]["requested_reviewers"] = [{"login": "Unrelated"}]
+    assert any("response lost" in error for error in run(api, queue)["errors"])
+    assert api.pulls[1]["assignees"] == [{"login": "Alice"}, {"login": "Bob"}]
+    assert any(item["login"] == "Unrelated" for item in api.pulls[1]["requested_reviewers"])
+    assert not run(api, queue)["errors"]
+    assert api.pulls[1]["assignees"] == [{"login": "Alice"}]
+    assert len([call for call in api.review_requests if call[1] == "POST"]) == 1
+
+
+def test_tracking_requests_can_service_new_pr_assignments_without_recursing_or_assigning_twice(queue, monkeypatch):
+    api = lifecycle.GitHub("isaac-sim/IsaacLab", SimpleNamespace(get_token=lambda **kwargs: "app-token"), "PVT_test")
+    queue[1].set_meta("project_id", api.project_id)
+    pr = pull(1)
+    assignments = []
+    polls = []
+
+    def listing(path, token, **kwargs):
+        if path.endswith("assignees"):
+            return [{"login": "Alice"}, {"login": "Bob"}]
+        return [copy.deepcopy(pr)]
+
+    def request(path, token, method="GET", payload=None, **kwargs):
+        if method == "POST":
+            assignments.append(payload["assignees"])
+            pr["assignees"] = [{"login": login} for login in payload["assignees"]]
+        return copy.deepcopy(pr)
+
+    monkeypatch.setattr(lifecycle.review, "_github_paginate", listing)
+    monkeypatch.setattr(lifecycle.review, "_github_json", request)
+    monkeypatch.setattr(
+        lifecycle.review, "_request_json", lambda *args, **kwargs: {"data": {"viewer": {"login": "bot"}}}
+    )
+
+    def poll():
+        polls.append(run(api, queue, full_reconciliation=False))
+
+    api.assignment_poll = poll
+    assert api.graphql("query { viewer { login } }") == {"viewer": {"login": "bot"}}
+    assert api.graphql("query { viewer { login } }") == {"viewer": {"login": "bot"}}
+    assert len(polls) == 2 and all(not result["errors"] for result in polls)
+    assert assignments == [["Alice"]]
+    assert not queue[1].allocations(pending=True)
+
+
 def test_controlled_backlog_admission_persistent_deadline_and_closure(queue):
     api = FakeGitHub([pull(1, old=True), pull(2)])
     first = run(api, queue)
     assert not first["errors"]
     assert api.assignments == [(2, "Alice")]
     assert not queue[1].pull(1).get("enrolled_at")
-    assert api.projects[1]["deadline_at"] is None
+    assert api.projects[1]["deadline_at"] == "2026-10-08T12:00:00+00:00"
 
     api.pulls[1]["labels"].append({"name": "lifecycle:enroll"})
     admission = NOW + dt.timedelta(days=1)
     run(api, queue, now=admission)
     assert api.assignments[-1] == (1, "Bob")
     assert lifecycle.timestamp(queue[1].pull(1)["enrolled_at"]) == admission
-    assert "overdue" not in label_names(api, 1)
+    assert "overdue" in label_names(api, 1)
     run(api, queue, now=admission + dt.timedelta(days=7))
-    assert "overdue" not in label_names(api, 1)
+    assert "overdue" in label_names(api, 1)
     run(api, queue, now=admission + dt.timedelta(days=7, seconds=1))
     assert "overdue" in label_names(api, 1)
     api.pulls[1]["state"] = "closed"
@@ -399,6 +533,7 @@ class ProjectGitHub(FakeGitHub):
         self.field_values = {}
         self.adapter = lifecycle.GitHub("isaac-sim/IsaacLab", None, "PVT_test")
         self.adapter.fields = {
+            "Reviewers": {"id": "Reviewers", "name": "Reviewers", "dataType": "REVIEWERS"},
             "Deadline": {"id": "Deadline", "name": "Deadline", "dataType": "DATE"},
             "Overdue": {
                 "id": "Overdue",
@@ -618,7 +753,7 @@ def test_backlog_intake_and_assignments_are_paced_across_polls_restarts_and_days
         assert lifecycle.timestamp(restarted.pull(3)["enrolled_at"]) == tomorrow
 
 
-def test_backlog_inventory_can_be_prioritized_without_bulk_assignment_or_deadlines(queue):
+def test_backlog_inventory_can_be_prioritized_without_bulk_assignment_or_resetting_opening_deadlines(queue):
     queue[0].update(max_work_priority="P1", auto_enroll_backlog=True)
     api = FakeGitHub([pull(number, old=True) for number in range(1, 16)])
     run(api, queue, full_reconciliation=False)
@@ -629,7 +764,7 @@ def test_backlog_inventory_can_be_prioritized_without_bulk_assignment_or_deadlin
     assert not api.assignments
     assert not queue[1].meta("backlog-admissions:2026-11-30")
     assert all(not queue[1].pull(number).get("enrolled_at") for number in api.projects)
-    assert all(item["deadline_at"] is None for item in api.projects.values())
+    assert all(item["deadline_at"] == "2026-10-08T12:00:00+00:00" for item in api.projects.values())
     for _ in range(3):
         run(api, queue)
     assert len(api.projects) == 15
@@ -638,16 +773,17 @@ def test_backlog_inventory_can_be_prioritized_without_bulk_assignment_or_deadlin
     assert not result["errors"]
     assert api.assignments == [(1, "Alice")]
     assert result["backlog_admissions_today"] == 1
-    assert api.projects[1]["deadline_at"] == "2026-12-07T12:00:00+00:00"
-    assert all(not api.pulls[number]["labels"] for number in range(2, 16))
+    assert api.projects[1]["deadline_at"] == "2026-10-08T12:00:00+00:00"
+    assert all(label_names(api, number) == {"overdue"} for number in range(2, 16))
     api.pulls[2]["labels"].append({"name": "overdue"})
     api.pulls[2]["state"] = "closed"
     run(api, queue)
     assert api.projects[2]["state"] == "closed"
-    assert label_names(api, 2) == {"overdue"}
+    assert label_names(api, 2) == set()
     api.pulls[2]["state"] = "open"
     run(api, queue)
-    assert api.projects[2]["state"] == "open" and api.projects[2]["deadline_at"] is None
+    assert api.projects[2]["state"] == "open" and api.projects[2]["deadline_at"] == "2026-10-08T12:00:00+00:00"
+    assert label_names(api, 2) == {"overdue"}
 
 
 def test_priority_cutoff_gates_backlog_recovery_and_triage_but_keeps_new_pr_ownership(queue, monkeypatch):
@@ -782,7 +918,8 @@ def test_unknown_legacy_workload_reserves_capacity_while_other_chauffeurs_contin
         ]
     )
     result = run(api, queue)
-    assert result["warnings"] and not result["errors"]
+    assert result["warnings"]
+    assert result["errors"] == ["#90 reviewers: Metadata temporarily unavailable"]
     assert api.assignments == [(2, "Bob")]
 
 
@@ -1027,7 +1164,8 @@ def test_project_has_one_fixed_deadline_across_policy_changes_and_reopening(queu
     pr = pull(1, labels=("priority:P1", "priority:proposed:P0"))
     record = {"item_id": "ITEM"}
     api.project(pr, record, queue[0])
-    assert "Deadline" not in api.field_values and "deadline_at" not in record
+    assert api.field_values["Deadline"]["date"] == "2026-12-07"
+    assert record["deadline_at"] == "2026-12-07T11:00:00+00:00"
     record["enrolled_at"] = NOW.isoformat()
     api.project(pr, record, queue[0])
     assert api.field_values == {
@@ -1035,7 +1173,7 @@ def test_project_has_one_fixed_deadline_across_policy_changes_and_reopening(queu
         "Priority": {"field": {"id": "Priority"}, "optionId": "P1"},
     }
     deadline = record["deadline_at"]
-    queue[0]["overdue_days"] = 30
+    record["deadline_at"] = "2027-01-01T00:00:00+00:00"
     pr.update(state="closed", merged_at=None)
     api.project(pr, record, queue[0])
     assert api.status == "Closed"
@@ -1048,7 +1186,7 @@ def test_project_has_one_fixed_deadline_across_policy_changes_and_reopening(queu
         api.adapter.check_project(force=True)
 
 
-def test_deadline_policy_changes_only_affect_future_admissions_and_preview_never_enrolls(queue):
+def test_deadlines_migrate_to_opening_plus_seven_days_and_preview_never_enrolls(queue):
     api = FakeGitHub([pull(1), pull(2, old=True, labels=("lifecycle:enroll",))])
     preview = run(api, queue, apply=False)
     assert not preview["errors"]
@@ -1056,15 +1194,18 @@ def test_deadline_policy_changes_only_affect_future_admissions_and_preview_never
     assert not queue[1].pull(2).get("deadline_at")
     run(api, queue)
     assert queue[1].pull(1)["deadline_at"] == "2026-12-07T11:00:00+00:00"
-    assert queue[1].pull(2)["deadline_at"] == "2026-12-07T12:00:00+00:00"
-    queue[0]["overdue_days"] = 30
+    assert queue[1].pull(2)["deadline_at"] == "2026-10-08T12:00:00+00:00"
+    record = queue[1].pull(2)
+    record["deadline_at"] = "2027-01-01T00:00:00+00:00"
+    queue[1].save(2, record)
     api.pulls[3] = pull(3)
     result = run(api, queue, now=NOW + dt.timedelta(days=8))
     assert not result["errors"]
     assert queue[1].pull(1)["deadline_at"] == "2026-12-07T11:00:00+00:00"
-    assert queue[1].pull(3)["deadline_at"] == "2026-12-30T11:00:00+00:00"
+    assert queue[1].pull(3)["deadline_at"] == "2026-12-07T11:00:00+00:00"
+    assert queue[1].pull(2)["deadline_at"] == "2026-10-08T12:00:00+00:00"
     assert "overdue" in label_names(api, 1)
-    assert "overdue" not in label_names(api, 3)
+    assert "overdue" in label_names(api, 3)
 
 
 def test_new_prs_are_assigned_ahead_of_backlog_even_when_every_chauffeur_is_full(queue):
@@ -1133,13 +1274,15 @@ def test_full_reconciliation_assigns_new_pr_before_legacy_scan_and_project_failu
     assert not api.projects
 
 
-def test_repository_assignment_uses_its_own_scope_when_project_authentication_fails(monkeypatch):
+def test_repository_assignment_uses_its_own_scope_when_project_or_team_authentication_fails(monkeypatch):
     def project_token(*args, **kwargs):
         raise RuntimeError("Project permission revoked")
 
     repository = SimpleNamespace(get_token=lambda **kwargs: "repository-token")
     project = SimpleNamespace(get_token=project_token)
-    api = lifecycle.GitHub("isaac-sim/IsaacLab", repository, "PVT_test", project_provider=project)
+    api = lifecycle.GitHub(
+        "isaac-sim/IsaacLab", repository, "PVT_test", project_provider=project, team_provider=project
+    )
     calls = []
 
     def request(url, token, **kwargs):
@@ -1149,6 +1292,8 @@ def test_repository_assignment_uses_its_own_scope_when_project_authentication_fa
     monkeypatch.setattr(lifecycle.review, "_request_json", request)
     with pytest.raises(RuntimeError, match="permission revoked"):
         api.graphql("query { viewer { login } }")
+    with pytest.raises(RuntimeError, match="permission revoked"):
+        api.request(f"{api.root}/pulls/1/requested_reviewers", "DELETE", {}, team_review=True)
     assert api.assign(1, "Alice")["assignees"] == [{"login": "Alice"}]
     assert calls == [("https://api.github.com/repos/isaac-sim/IsaacLab/issues/1/assignees", "repository-token")]
 
@@ -1268,6 +1413,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
         },
         {"id": "TITLE", "name": "Title", "dataType": "TITLE"},
         {"id": "ASSIGNEES", "name": "Assignees", "dataType": "ASSIGNEES"},
+        {"id": "REVIEWERS", "name": "Reviewers", "dataType": "REVIEWERS"},
     ]
     writes = []
     lose_response = True
@@ -1378,13 +1524,14 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     assert plan["url"] == "https://github.com/orgs/isaac-sim/projects/42"
     assert plan["id"] == "PVT_test" and plan["activated"] is False
     assert linked == [{"id": "REPO"}]
-    assert plan["columns"] == ["Title", "Assignees", "Priority", "Status", "Deadline", "Overdue"]
+    assert plan["columns"] == ["Title", "Assignees", "Reviewers", "Priority", "Status", "Deadline", "Overdue"]
     assert plan["priority_options"] == ["P0", "P1", "P2", "P3"]
     assert plan["view_url"] == "https://github.com/orgs/isaac-sim/projects/42/views/1"
     assert plan["required_actions"] == ["Turn off Project workflow: Item closed"]
     assert [field["id"] for field in views[0]["configuration"]["visibleFields"]["nodes"]] == [
         "TITLE",
         "ASSIGNEES",
+        "REVIEWERS",
         "PRIORITY",
         "STATUS",
         "DATE",
@@ -1417,7 +1564,11 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     views[0]["configuration"]["visibleFields"]["nodes"] = [{"id": "TITLE"}]
     view = api.setup_project()
     assert views[0]["name"] == "Human view" and views[0]["filter"] == "priority:P0"
-    assert views[0]["configuration"]["visibleFields"]["nodes"] == [{"id": "TITLE"}, {"id": "OVERDUE"}]
+    assert views[0]["configuration"]["visibleFields"]["nodes"] == [
+        {"id": "TITLE"},
+        {"id": "REVIEWERS"},
+        {"id": "OVERDUE"},
+    ]
     assert view["view_url"].endswith("/views/3")
     writes.clear()
     api.setup_project()

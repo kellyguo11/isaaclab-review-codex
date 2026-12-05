@@ -249,11 +249,19 @@ def test_token_provider_rejects_a_different_github_app(monkeypatch, tmp_path) ->
 
 
 @pytest.mark.parametrize(
-    "write,grant,setup",
-    [(False, True, False), (True, True, False), (True, False, False), (True, True, True), (False, True, True)],
+    "write,grant,setup,members",
+    [
+        (False, True, False, True),
+        (True, True, False, False),
+        (True, False, False, False),
+        (True, True, True, False),
+        (False, True, True, False),
+        (True, True, False, True),
+        (True, False, False, True),
+    ],
 )
 def test_project_tokens_use_bounded_requests_and_require_the_requested_grant(
-    monkeypatch, tmp_path, write, grant, setup
+    monkeypatch, tmp_path, write, grant, setup, members
 ):
     local_bot = _load_local_bot()
     key = tmp_path / "app.pem"
@@ -267,6 +275,8 @@ def test_project_tokens_use_bounded_requests_and_require_the_requested_grant(
     }
     if write:
         permissions["issues"] = "write"
+        if members:
+            permissions["members"] = "read"
     requests = []
 
     def request(url, token, **kwargs):
@@ -280,12 +290,12 @@ def test_project_tokens_use_bounded_requests_and_require_the_requested_grant(
             return {"repositories": [{"full_name": "isaac-sim/IsaacLab"}]}
         returned = dict(permissions)
         if not grant:
-            returned.pop("organization_projects")
+            returned.pop("members" if write and members else "organization_projects")
         return {"token": "installation-token", "permissions": returned, "expires_at": "2099-01-01T00:00:00Z"}
 
     monkeypatch.setattr(local_bot.automated_review, "_request_json", request)
     provider = local_bot.GitHubAppTokenProvider(
-        "isaac-sim/IsaacLab", "app", key, projects=True, project_setup=setup, timeout_seconds=30
+        "isaac-sim/IsaacLab", "app", key, projects=True, project_setup=setup, members=members, timeout_seconds=30
     )
     if grant:
         assert provider.get_token(write=write) == "installation-token"

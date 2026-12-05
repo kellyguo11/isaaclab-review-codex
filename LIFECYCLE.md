@@ -15,13 +15,14 @@ and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3).
   UTC day** by default. Restarts and deployments preserve both budgets.
 - Existing backlog is also added to the Project as a tracking inventory, at
   most four new rows per full pass, with already-assigned PRs shown first. This
-  does not assign people, enroll active work, or start deadlines. It lets
+  does not assign people or enroll active work. Deadlines still reflect opening
+  plus seven days, including overdue backlog. It lets
   maintainers prioritize directly in the board before admitting work.
 - New, unassigned PRs use a **10-second assignment poll**. Assignment runs before
   backlog size scans, classification, or Project updates. It does not wait for
   inference or an available effort slot. Prefer someone within effort capacity;
   if everyone is full, choose the least-loaded eligible shepherd and report
-  `capacity_overflow`. Never assign the author or replace a manual assignee.
+  `capacity_overflow`. Never assign the author; preserve a single manual assignee.
   GitHub outages, permission failures, or a roster with no eligible non-author
   can prevent assignment; these remain visible errors or warnings and are retried.
 - `lifecycle:enroll` prioritizes a maintainer's backlog selections within that
@@ -37,18 +38,16 @@ and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3).
   fairness ties before current workload and round robin.
 - At most three backlog assignment attempts occur per tracking pass, including
   backlog recovery retries. New PRs bypass that throttle and the daily backlog
-  budget. Closed PRs consume no
-  active workload. Authors are excluded and manual assignees are preserved.
+  budget. Closed PRs consume no active workload. Authors are excluded. Multiple
+  assignees are consolidated into one shepherd, with the others moved to review.
 - A refused or uncertain assignment does not stop other PRs. Pending intents
   remain durable until GitHub confirms the outcome or they can be cancelled.
   Only App-eligible roster members receive automatic assignments.
-- One seven-day **Deadline** starts at opening for new PRs and enrollment for
-  backlog PRs. It is saved with the enrollment: pushes, stage changes, handoffs,
-  reopening, deployment, and later policy changes do not reset it. Changing
-  `overdue_days` affects future admissions only. Older state without a saved
-  deadline receives its enrollment-based deadline on its first tracking pass.
-  Original creation and enrollment times stay in private state, without extra
-  Project date fields. Release milestones remain entirely human-controlled.
+- One **Deadline** is exactly seven days after the PR originally opened,
+  including backlog that has not entered active work. Pushes, stage changes,
+  handoffs, reopening, and deployment do not reset it. Existing enrollment-based
+  deadlines migrate to this opening-based rule on the next tracking pass. The
+  old `overdue_days` policy key is removed. Release milestones remain human-controlled.
 - The model proposes classification, priority, effort, and disposition. It cannot
   select people, confirm priority, close, approve, merge, or execute PR content.
   Confirm priority in the Project's Priority field. Before a PR is imported,
@@ -58,19 +57,47 @@ and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3).
   Backend-independent work may receive `backend:agnostic`; uncertain impact uses
   `backend:needs-triage`. Prompt, vocabulary, and model changes invalidate advisory caches.
 - The PR's native **Assignees** field identifies its shepherd. The worker adds
-  one assignee, preserves manual handoffs, and warns if humans assign several
-  people. There is no separate owner or shepherd field. The policy's existing
+  one assignee and preserves manual handoffs. When several people are assigned,
+  it keeps one non-author shepherd and moves the rest to reviewers. Review
+  requests must be confirmed before redundant assignees are removed. There is
+  no separate owner or shepherd field. The policy's existing
   `chauffeurs` key names the shepherd roster.
 
 ## The board
 
-Show **Title · Assignees · Priority · Status · Deadline · Overdue**. The linked PR supplies its
+Show **Title · Assignees · Reviewers · Priority · Status · Deadline · Overdue**. The linked PR supplies its
 title, URL, and assignee. Group or filter by Assignees to review each shepherd's
 queue; sort by Deadline to find the next merge-or-close decisions. A red **Overdue**
 flag beside Deadline highlights missed deadlines in every saved view, while
 Status continues to show the review or CI stage. The saved **Overdue** view uses
-`is:open overdue:Overdue` to collect these PRs. Passive backlog rows without a
-Deadline remain unflagged.
+`is:open overdue:Overdue` to collect these PRs. Passive backlog can be overdue;
+the flag does not enroll it or trigger bulk assignment.
+
+## Reviewers
+
+The native **Reviewers** field reflects GitHub review requests and review history
+automatically. The service normally selects two people based on the changed
+files, the ordered `reviewer_rules` ownership map, and existing review requests.
+The initial map follows the maintained Isaac Lab checkout's CODEOWNERS, with
+legacy PhysX paths included. The live repository currently has no CODEOWNERS
+file; this explicit policy is the routing authority until maintainers update it.
+Later matching rules override earlier ones. Changelog fragments do not add
+unrelated review groups. Existing relevant requests win ties, followed by lower
+review workload. Authors and bots are excluded.
+
+Former coassignees keep their review role. Reviewers with unresolved change
+requests are retained, and disjoint ownership areas can require extra specialists
+beyond two. The worker removes unrelated pending requests and the broad
+`isaac-lab-core-team` request after selecting individuals. Other specialist teams
+are preserved. Submitted reviews are never dismissed or deleted. A completed
+review counts toward the selected pair; polls and pushes do not repeatedly
+request it again. A lost response is reconciled before retrying.
+
+Unassigned backlog does not receive new review requests before active intake;
+existing requests may be trimmed. Existing assigned PRs and newly admitted work
+can receive the selected reviewers. Each full pass processes up to two participant
+updates, prioritizing multiple assignees. A deployment can import verified cleanup
+results without changing enrollment or intake budgets.
 
 ## Priority and active work
 
@@ -97,8 +124,8 @@ policy; this cutoff controls the lifecycle queue and advisory triage.
 If Project reads fail, new PR ownership continues while active backlog work and
 lifecycle triage pause until authoritative priorities can be read again.
 
-Backlog rows without a Deadline have not entered active work. Set their Priority
-to P0 or P1 in the board to select them for the paced intake. For a PR not yet
+Set backlog Priority to P0 or P1 in the board to select it for paced intake.
+Deadline and Overdue describe age, independently of active intake. For a PR not yet
 imported, a confirmed `priority:P0` or `priority:P1` label seeds that choice.
 An enrollment label does not bypass the
 cutoff or daily limits. Missing confirmed priority starts at P2; conflicting
@@ -138,8 +165,11 @@ One Status field reports the actionable gate:
 | Merge blocked | Approvals and checks are done; another GitHub merge gate remains. |
 | Blocked | A shepherd has recorded an external dependency or manual hold. |
 
-Reviews, CI, and mergeability are refreshed every full tracking pass, normally
-once a minute, including when the PR's head and `updated_at` have not changed.
+Reviews, CI, and mergeability are refreshed every full tracking pass, including
+when the PR's head and `updated_at` have not changed. Full passes start at most
+once a minute and can take longer for a large queue or recovery. New-PR assignment
+polls continue between API requests during long full passes, without waiting for
+Project migration or review cleanup to finish.
 Workflow facts are read in batches of 20 to stay below GitHub's query execution
 timeout; existing Project items use batches of 50. Unchanged tracked items need
 no individual Project request or field write.
@@ -249,10 +279,15 @@ database. Use an explicit bounded evaluation budget when choosing another databa
 
 ## Project access and preflight
 
-The App needs organization Projects read/write permission,
+The App needs organization Projects read/write permission and Members read
+permission for removing broad team review requests,
 accepted by the `isaac-sim` installation, plus the existing repository Contents
 read, Issues write, and Pull requests write permissions. The installation tokens
 remain scoped to `isaac-sim/IsaacLab`.
+Team cleanup uses a separate token with Members read; ordinary assignment and
+Project tokens do not request it. A missing team grant does not pause new-PR
+ownership. Preflight reports the missing grant, and failed cleanup keeps the
+coassignees and retry intent intact.
 Explicit `--setup-project --apply` also requests repository Contents write for
 creating the repository link, including when resuming an unlinked Project.
 The App must grant that permission during setup; normal worker tokens continue
@@ -260,7 +295,7 @@ to request Contents read only. Workflow-settings queries use the Project write
 grant even though those queries make no changes.
 
 An organization admin can enable **Organization permissions → Projects → Read
-and write** in the [GitHub App settings](https://github.com/organizations/isaac-sim/settings/apps/isaaclab-review-bot/permissions)
+and write** and **Members → Read-only** in the [GitHub App settings](https://github.com/organizations/isaac-sim/settings/apps/isaaclab-review-bot/permissions)
 and approve the change in the [installation settings](https://github.com/organizations/isaac-sim/settings/installations).
 Updating only the App declaration is insufficient: the installation must accept
 the new grant. Existing reviewer operation does not need this Project grant.
@@ -279,7 +314,7 @@ After the grant is accepted, create or resume setup:
 
 This creates **Isaac Lab PR Queue**, linked to `isaac-sim/IsaacLab`, or resumes an
 open organization Project with that exact title. It prints the actual **url**
-and **id**, plus a **view_url** for its six-column table and **overdue_view_url**;
+and **id**, plus a **view_url** for its seven-column table and **overdue_view_url**;
 put the `PVT_...` ID in the private environment as `PR_LIFECYCLE_PROJECT_ID`.
 It creates the Status, Priority, and Overdue options and Deadline field
 without enrolling, assigning, labeling, or commenting on any PR. Repeating setup
@@ -292,15 +327,16 @@ For a manually created Project, the required fields are:
 
 | Field | Type/options |
 | --- | --- |
+| Reviewers | GitHub's native Reviewers field; maintained by GitHub |
 | Deadline | Date |
 | Priority | Single select: P0, P1, P2, P3 |
 | Overdue | Single select: Overdue (red); blank when on time or resolved |
 | Status | Single select: Unassigned, Draft, Requested change, CI failure, Pending reviews, CI running, Merge conflict, Checking, Merge blocked, Blocked, Ready to merge, Merged, Closed |
 
-Setup saves a **PR queue** table view showing Title, Assignees, Priority, Status,
-Deadline, and Overdue. It reuses the first view on an empty board; on populated
+Setup saves a **PR queue** table view showing Title, Assignees, Reviewers, Priority,
+Status, Deadline, and Overdue. It reuses the first view on an empty board; on populated
 boards it creates or updates its named view. It also creates or updates the
-**Overdue** view and adds the Overdue column to other saved views while preserving
+**Overdue** view and adds Reviewers and Overdue to other saved views while preserving
 their filters and layouts. The worker never edits milestones. A database is
 bound to its repository and first live Project; changing Project requires an
 explicit item migration rather than reusing stale item IDs.

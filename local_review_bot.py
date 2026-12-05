@@ -90,6 +90,7 @@ class GitHubAppTokenProvider:
         *,
         projects: bool = False,
         project_setup: bool = False,
+        members: bool = False,
         timeout_seconds: float | None = None,
     ):
         """Initialize the token provider.
@@ -100,6 +101,7 @@ class GitHubAppTokenProvider:
             private_key_path: App private key PEM file.
             projects: Include organization Projects access for the lifecycle worker.
             project_setup: Allow repository linking during explicit Project setup only.
+            members: Read organization teams when removing broad lifecycle review requests.
             timeout_seconds: Override request timeouts without retrying uncertain mutations.
         """
         _split_repository(repository)
@@ -109,6 +111,7 @@ class GitHubAppTokenProvider:
         self._private_key_path = private_key_path
         self._projects = projects
         self._project_setup = project_setup
+        self._members = members
         self._request_options = (
             {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds, "max_attempts": 1}
         )
@@ -156,6 +159,8 @@ class GitHubAppTokenProvider:
         }
         if write:
             permissions["issues"] = "write"
+            if self._members:
+                permissions["members"] = "read"
         if self._projects:
             permissions["organization_projects"] = "write" if write else "read"
         response = _github_app_json(
@@ -180,6 +185,7 @@ class GitHubAppTokenProvider:
             "pull_requests": pull_request_access,
             **({"issues": "write"} if write else {}),
             **({"organization_projects": "write" if write else "read"} if self._projects else {}),
+            **({"members": "read"} if write and self._members else {}),
         }
         if any(permissions.get(name) != access for name, access in expected_permissions.items()):
             raise RuntimeError(f"GitHub returned unexpected installation-token permissions: {permissions}.")
