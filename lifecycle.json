@@ -7,6 +7,7 @@
   "max_backlog_assignments_per_poll": 3,
   "auto_enroll_backlog": true,
   "backlog_prs_per_day": 2,
+  "max_work_priority": "P1",
   "max_triages_per_poll": 3,
   "max_model_calls_per_day": 30,
   "minimum_confidence": 0.75,

@@ -68,6 +68,9 @@ class FakeGitHub:
     def refresh_project_items(self, records):
         pass
 
+    def priority(self, pr, record):
+        return record.get("priority") if record.get("priority_initialized") else lifecycle.seed_priority(pr)
+
     def open_pulls(self):
         return [copy.deepcopy(pr) for pr in self.pulls.values() if pr["state"] == "open"]
 
@@ -148,6 +151,7 @@ def queue(tmp_path):
     config["chauffeurs"] = ["Alice", "Bob"]
     config["auto_enroll_backlog"] = False
     config["max_backlog_assignments_per_poll"] = 100
+    config["max_work_priority"] = "P3"
     state = lifecycle.Store(tmp_path / "lifecycle.sqlite3", config["repository"])
     state.set_meta("launch_at", "2026-11-29T12:00:00+00:00")
     yield config, state
@@ -390,6 +394,11 @@ class ProjectGitHub(FakeGitHub):
         self.adapter = lifecycle.GitHub("isaac-sim/IsaacLab", None, "PVT_test")
         self.adapter.fields = {
             "Deadline": {"id": "Deadline", "name": "Deadline", "dataType": "DATE"},
+            "Priority": {
+                "id": "Priority",
+                "name": "Priority",
+                "options": [{"id": name, "name": name} for name in ("P0", "P1", "P2", "P3")],
+            },
             "Status": {
                 "id": "Status",
                 "name": "Status",
@@ -427,6 +436,8 @@ class ProjectGitHub(FakeGitHub):
             self.added += 1
             self.missing = False
             return {"addProjectV2ItemById": {"item": {"id": "ITEM_new"}}}
+        if "nodes(ids:$ids)" in query:
+            return {"nodes": [self.graphql("query item", id=id_)["node"] for id_ in variables["ids"]]}
         if query.lstrip().startswith("query"):
             return {
                 "node": None
@@ -451,15 +462,24 @@ class ProjectGitHub(FakeGitHub):
     def project(self, pr, record, config):
         self.adapter.project(pr, record, config)
 
+    def refresh_project_items(self, records):
+        self.adapter.refresh_project_items(records)
+
+    def priority(self, pr, record):
+        return self.adapter.priority(pr, record)
+
 
 def test_deleted_project_item_recovers_on_next_poll(queue):
     api = ProjectGitHub([pull(1, assignees=("Alice",))], missing=True)
-    queue[1].save(1, {"enrolled_at": NOW.isoformat(), "item_id": "ITEM_deleted"})
+    queue[1].save(
+        1, {"enrolled_at": NOW.isoformat(), "item_id": "ITEM_deleted", "priority": "P0", "priority_initialized": True}
+    )
     assert run(api, queue)["errors"]
     result = run(api, queue)
     assert not result["errors"]
     assert api.added == 1
     assert queue[1].pull(1)["item_id"] == "ITEM_new"
+    assert api.field_values["Priority"]["optionId"] == "P0"
 
 
 def test_project_status_follows_reviews_and_ci_without_a_push_and_preserves_manual_block(queue):
@@ -552,6 +572,96 @@ def test_backlog_intake_and_assignments_are_paced_across_polls_restarts_and_days
         assert lifecycle.timestamp(restarted.pull(3)["enrolled_at"]) == tomorrow
 
 
+def test_priority_cutoff_gates_backlog_recovery_and_triage_but_keeps_new_pr_ownership(queue, monkeypatch):
+    config, state = queue
+    config.update(max_work_priority="P1", auto_enroll_backlog=True, backlog_prs_per_day=10, max_active_weight=100)
+    api = FakeGitHub(
+        [
+            pull(1, old=True, labels=("priority:P3", "lifecycle:enroll")),
+            pull(2, old=True, labels=("priority:proposed:P0",)),
+            pull(3, old=True, labels=("priority:P1",)),
+            pull(4, old=True, labels=("priority:P0",)),
+            pull(5, labels=("priority:P3",)),
+            pull(6, old=True, labels=("priority:P3",)),
+        ]
+    )
+    state.save(6, {"enrolled_at": NOW.isoformat(), "is_backlog": True})
+    state.reserve(6, "Alice", 1, NOW)
+    triaged = []
+
+    def triage(api, store, config, runtime, pr, record, now):
+        triaged.append(pr["number"])
+        return {}
+
+    monkeypatch.setattr(lifecycle, "triage_update", triage)
+    result = run(api, queue, llm=True)
+    assert not result["errors"]
+    assert [number for number, _ in api.assignments] == [5, 4, 3]
+    assert triaged == [4, 3]
+    assert result["backlog_admissions_today"] == 2
+    assert not state.pull(1).get("enrolled_at") and not state.pull(2).get("enrolled_at")
+    assert not state.allocations(pending=True)
+    assert api.projects[5] and api.projects[6]
+    assert all(item["priority_deferred"] for item in result["items"] if item["number"] in {5, 6})
+    assert not run(api, queue, full_reconciliation=False)["errors"]
+    # Losing the authoritative board pauses priority work while new ownership continues.
+    api.pulls[7] = pull(7, labels=("priority:P0",))
+    api.pulls[8] = pull(8, old=True, labels=("priority:P0",))
+
+    def unavailable(records):
+        raise RuntimeError("Project unavailable")
+
+    monkeypatch.setattr(api, "refresh_project_items", unavailable)
+    result = run(api, queue, llm=True)
+    assert result["errors"]
+    assert [number for number, _ in api.assignments] == [5, 4, 3, 7]
+    assert not state.pull(8).get("enrolled_at")
+    assert triaged == [4, 3]
+
+
+def test_board_priority_edits_control_work_without_resetting_deadline_or_being_overwritten(queue, monkeypatch):
+    queue[0].update(max_work_priority="P1", max_active_weight=1)
+    api = ProjectGitHub(
+        [
+            pull(1, old=True, labels=("priority:P1", "lifecycle:enroll")),
+            pull(2, old=True, assignees=("Alice", "Bob"), lines=2000, labels=("priority:P3",)),
+        ]
+    )
+    triaged = []
+
+    def triage(api, store, config, runtime, pr, record, now):
+        triaged.append(pr["number"])
+        return {}
+
+    monkeypatch.setattr(lifecycle, "triage_update", triage)
+    assert not run(api, queue)["errors"]
+    assert len(api.assignments) == 1
+    record = queue[1].pull(1)
+    original_deadline = record["deadline_at"]
+    api.field_values["Priority"]["optionId"] = "P3"
+    api.pulls[1]["assignees"] = []
+    preview = run(api, queue, apply=False)
+    assert preview["items"][0]["priority"] == "P3" and preview["items"][0]["priority_deferred"]
+    assert len(api.assignments) == 1
+    result = run(api, queue, llm=True, now=NOW + dt.timedelta(minutes=1))
+    assert not result["errors"]
+    assert result["items"][0]["priority"] == "P3" and result["items"][0]["priority_deferred"]
+    assert not triaged and len(api.assignments) == 1
+    assert api.field_values["Priority"]["optionId"] == "P3"
+    api.field_values["Priority"]["optionId"] = "P0"
+    assert not run(api, queue, llm=True, now=NOW + dt.timedelta(minutes=2))["errors"]
+    assert triaged == [1] and len(api.assignments) == 2
+    assert queue[1].pull(1)["priority"] == "P0"
+    # Clearing the board priority defers work until a human prioritizes it again.
+    del api.field_values["Priority"]
+    api.pulls[1]["assignees"] = []
+    assert not run(api, queue, llm=True, now=NOW + dt.timedelta(minutes=3))["errors"]
+    assert len(api.assignments) == 2 and triaged == [1]
+    assert "Priority" not in api.field_values
+    assert queue[1].pull(1)["priority"] is None
+    assert queue[1].pull(1)["deadline_at"] == original_deadline
+
+
 def test_backlog_reports_progress_without_intake_and_pilot_scope_limits_writes(queue):
     queue[0]["auto_enroll_backlog"] = True
     api = FakeGitHub([pull(1, old=True), pull(2, old=True), pull(3, old=True), pull(4)])
@@ -626,7 +736,10 @@ def test_changed_description_defers_stale_advisory_publication(queue, monkeypatc
 def test_background_triage_does_not_delay_queue_management_or_overwrite_enrollment(queue, tmp_path, monkeypatch):
     entered = threading.Event()
     release = threading.Event()
-    api = FakeGitHub([pull(1)])
+    queue[0]["max_work_priority"] = "P1"
+    api = FakeGitHub(
+        [pull(1, labels=("priority:P3",)), pull(2, labels=("priority:P1",)), pull(3, labels=("priority:P0",))]
+    )
     runtime = SimpleNamespace(
         **vars(RUNTIME), repository=queue[0]["repository"], client_id="app", private_key_path=tmp_path / "key"
     )
@@ -636,7 +749,7 @@ def test_background_triage_does_not_delay_queue_management_or_overwrite_enrollme
     def completion(*args, **kwargs):
         entered.set()
         assert release.wait(5), "Test did not release the model request"
-        return {"choices": [{"message": {"content": json.dumps(model_proposal(api.pulls[1]["html_url"]))}}]}
+        return {"choices": [{"message": {"content": json.dumps(model_proposal(api.pulls[3]["html_url"]))}}]}
 
     monkeypatch.setattr(lifecycle.review, "_request_json", completion)
     first = run(api, queue)
@@ -644,17 +757,19 @@ def test_background_triage_does_not_delay_queue_management_or_overwrite_enrollme
         try:
             worker.start(queue[1], first["items"], NOW)
             assert entered.wait(5), "Model request did not start"
-            api.pulls[2] = pull(2)
+            assert worker.number == 3
+            api.pulls[4] = pull(4)
             run(api, queue)
-            assert api.assignments == [(1, "Alice"), (2, "Bob")]
+            assert api.assignments == [(1, "Alice"), (2, "Bob"), (3, "Alice"), (4, "Bob")]
             assert not worker.future.done()
         finally:
             release.set()
         worker.future.result(timeout=5)
         assert not worker.collect(queue[1], NOW)
-    assert queue[1].pull(1)["enrolled_at"] == "2026-11-30T11:00:00Z"
+    assert queue[1].pull(3)["enrolled_at"] == "2026-11-30T11:00:00Z"
+    assert queue[1].pull(3)["priority"] == "P0"
     run(api, queue)
-    assert "Triage proposal" in api.briefs[1]
+    assert "Triage proposal" in api.briefs[3]
 
 
 def test_online_backup_restores_intake_budget_and_pending_assignment_recovery(queue, tmp_path):
@@ -771,6 +886,7 @@ def test_published_advisory_removes_model_links_and_mentions(queue, monkeypatch)
         ("max_backlog_assignments_per_poll", True),
         ("size_weights", [[100, 1]]),
         ("minimum_confidence", float("nan")),
+        ("max_work_priority", "P9"),
     ],
 )
 def test_invalid_policy_is_rejected_before_startup(queue, field, value):
@@ -833,7 +949,10 @@ def test_project_has_one_fixed_deadline_across_policy_changes_and_reopening(queu
     pr = pull(1, labels=("priority:P1", "priority:proposed:P0"))
     record = {"item_id": "ITEM", "enrolled_at": NOW.isoformat()}
     api.project(pr, record, queue[0])
-    assert api.field_values == {"Deadline": {"field": {"id": "Deadline"}, "date": "2026-12-07"}}
+    assert api.field_values == {
+        "Deadline": {"field": {"id": "Deadline"}, "date": "2026-12-07"},
+        "Priority": {"field": {"id": "Priority"}, "optionId": "P1"},
+    }
     deadline = record["deadline_at"]
     queue[0]["overdue_days"] = 30
     pr.update(state="closed", merged_at=None)
@@ -1038,6 +1157,7 @@ def test_project_refresh_batches_unchanged_items_including_removed_items(queue, 
                         "nodes": [
                             {"field": {"id": "Status"}, "optionId": "Unassigned"},
                             {"field": {"id": "Deadline"}, "date": "2026-12-07"},
+                            {"field": {"id": "Priority"}, "optionId": "P2"},
                         ]
                     },
                 }
@@ -1105,9 +1225,19 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
             created = True
             raise RuntimeError("Create response lost")
         if "updateProjectV2Field" in query:
-            fields[0]["options"] = [{"id": value.get("id", value["name"]), **value} for value in variables["options"]]
+            field = next(field for field in fields if field["id"] == variables["field"])
+            field["options"] = [{"id": value.get("id", value["name"]), **value} for value in variables["options"]]
             return {}
         if "createProjectV2Field" in query:
+            if 'name:"Priority"' in query:
+                fields.append(
+                    {
+                        "id": "PRIORITY",
+                        "name": "Priority",
+                        "options": [{"id": value["name"], **value} for value in variables["options"]],
+                    }
+                )
+                return {}
             fields.append({"id": "DATE", "name": "Deadline", "dataType": "DATE"})
             if lose_response:
                 lose_response = False
@@ -1157,16 +1287,18 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     plan = api.setup_project()
     assert plan["url"] == "https://github.com/orgs/isaac-sim/projects/42"
     assert plan["id"] == "PVT_test" and plan["activated"] is False
-    assert plan["columns"] == ["Title", "Assignees", "Status", "Deadline"]
+    assert plan["columns"] == ["Title", "Assignees", "Priority", "Status", "Deadline"]
+    assert plan["priority_options"] == ["P0", "P1", "P2", "P3"]
     assert plan["view_url"] == "https://github.com/orgs/isaac-sim/projects/42/views/1"
     assert plan["required_actions"] == ["Turn off Project workflow: Item closed"]
     assert [field["id"] for field in views[0]["configuration"]["visibleFields"]["nodes"]] == [
         "TITLE",
         "ASSIGNEES",
+        "PRIORITY",
         "STATUS",
         "DATE",
     ]
-    assert len(writes) == 1
+    assert len(writes) == 2  # Create Priority and save the five-column view.
     writes.clear()
     api.setup_project()
     assert not writes
@@ -1177,8 +1309,12 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     # An existing populated board keeps the identities and values of its older options.
     populated = True
     fields[0]["options"] = [{"id": "MANUAL", "name": "External hold", "color": "GRAY", "description": ""}]
+    priority = next(field for field in fields if field["name"] == "Priority")
+    priority["options"] = [{"id": "PRIORITY-P0", "name": "P0", "color": "RED", "description": "urgent"}]
     api.setup_project()
     assert fields[0]["options"][0]["id"] == "MANUAL"
+    assert priority["options"][0]["id"] == "PRIORITY-P0"
+    assert {option["name"] for option in priority["options"]} == {"P0", "P1", "P2", "P3"}
     views[0]["name"] = "Human view"
     view = api.setup_project()
     assert views[0]["name"] == "Human view"

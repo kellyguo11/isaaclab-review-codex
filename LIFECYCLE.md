@@ -22,7 +22,9 @@ database, and restart cycle separate from the running reviewer.
   set `backlog_prs_per_day` to `0` to pause all further backlog intake and
   automatic backlog assignment attempts. Existing enrolled items remain tracked.
 - There is **no PR-count cap**. Backlog effort capacity is six points per
-  shepherd by default, including open legacy assignments. Human effort labels
+  shepherd by default, including open legacy assignments within the active
+  priority cutoff. Deferred work retains its assignee but does not consume active
+  effort capacity. Human effort labels
   override size estimates. Recent size-weighted allocation over 14 days breaks
   fairness ties before current workload and round robin.
 - At most three backlog assignment attempts occur per tracking pass, including
@@ -41,9 +43,10 @@ database, and restart cycle separate from the running reviewer.
   Project date fields. Release milestones remain entirely human-controlled.
 - The model proposes classification, priority, effort, and disposition. It cannot
   select people, confirm priority, close, approve, merge, or execute PR content.
-  Confirm priority through exactly one `priority:P0` through `priority:P3` label.
-  Priority stays in labels; it does not need another Project field.
-  `priority:proposed:*` remains advisory.
+  Before backlog admission, confirm priority through exactly one `priority:P0`
+  through `priority:P3` label. This seeds the Project's Priority field; once an
+  item is enrolled, edit Priority in the Project. `priority:proposed:*` remains
+  advisory and never promotes work past the cutoff.
   Backend-independent work may receive `backend:agnostic`; uncertain impact uses
   `backend:needs-triage`. Prompt, vocabulary, and model changes invalidate advisory caches.
 - The PR's native **Assignees** field identifies its shepherd. The worker adds
@@ -53,10 +56,57 @@ database, and restart cycle separate from the running reviewer.
 
 ## The board
 
-Show just **Title · Assignees · Status · Deadline**. The linked PR supplies its
+Show **Title · Assignees · Priority · Status · Deadline**. The linked PR supplies its
 title, URL, and assignee. Group or filter by Assignees to review each shepherd's
 queue; sort by Deadline to find the next merge-or-close decisions. The `overdue`
 label highlights missed deadlines without replacing the current stage.
+
+## Priority and active work
+
+| Priority | Meaning |
+| --- | --- |
+| P0 | Urgent: critical fixes and release blockers. |
+| P1 | High: work that should move next. |
+| P2 | Normal: the default for work without a confirmed priority. |
+| P3 | Low: work that can wait while higher priorities are handled. |
+
+The initial policy sets `"max_work_priority": "P1"`: only P0 and P1 enter new
+backlog work, receive automatic backlog assignments, or consume lifecycle model
+triage calls. P0 runs before P1, then age and the existing intake budgets apply.
+Use P2 to include normal work, P3 to include all rated work, or P0 for urgent-only
+operation. Change the private policy JSON and restart only the lifecycle worker.
+
+New PRs always receive a shepherd, enter tracking, and receive their resolution
+deadline regardless of priority. Lower-priority new or already-enrolled PRs keep
+their owner, Status, and Deadline. They remain tracked, including closure and
+overdue updates, while active lifecycle triage and backlog assignment wait.
+Lowering priority never extends or pauses the deadline: the shepherd still owes
+a merge-or-close decision. The independently running code reviewer keeps its own
+policy; this cutoff controls the lifecycle queue and advisory triage.
+If Project reads fail, new PR ownership continues while active backlog work and
+lifecycle triage pause until authoritative priorities can be read again.
+
+For a PR not yet on the board, add a confirmed `priority:P0` or `priority:P1`
+label to prioritize backlog intake. An enrollment label does not bypass the
+cutoff or daily limits. Missing confirmed priority starts at P2; conflicting
+confirmed labels defer intake until corrected. A model's proposed P0 is not a
+confirmed P0.
+
+Once enrolled, **the Project's Priority field is authoritative**. Board changes
+are read before selecting work on the next full tracking pass, normally within
+a minute. The worker does not overwrite human edits or mirror later label edits
+into the board. Clearing Priority defers work until it is rated again. Original
+priority labels are intake hints; use the field after enrollment. A recreated
+Project item retains its saved priority.
+Preview reads the current field when a Project is configured; without a connected
+Project it uses confirmed intake labels and saved priorities.
+
+Filter the board with `priority:P0,P1` to focus on high-priority work, optionally
+adding `-status:Merged,Closed`, and save the view. GitHub supports
+[comma-separated values for one field](https://docs.github.com/en/issues/planning-and-tracking-with-projects/customizing-views-in-your-project/filtering-projects).
+Keep an unfiltered view available for ownership, lower-priority work, and deadlines.
+
+## Status
 
 One Status field reports the actionable gate:
 
@@ -137,7 +187,8 @@ Both routes discard inherited personal GitHub tokens.
 
 For an older prototype configuration, remove `max_active_prs` and rename
 `max_assignments_per_poll` to `max_backlog_assignments_per_poll`. Copy the current
-policy file deliberately; the worker rejects incomplete or obsolete policies.
+policy file deliberately, including `max_work_priority`; the worker rejects
+incomplete or obsolete policies.
 
 ## Preview and evaluate
 
@@ -206,8 +257,9 @@ After the grant is accepted, create or resume setup:
 
 This creates **Isaac Lab PR Queue**, linked to `isaac-sim/IsaacLab`, or resumes an
 open organization Project with that exact title. It prints the actual **url**
-and **id**, plus a **view_url** for its four-column table; put the `PVT_...` ID
-in the private environment as `PR_LIFECYCLE_PROJECT_ID`. It creates the Status options and Deadline field
+and **id**, plus a **view_url** for its five-column table; put the `PVT_...` ID
+in the private environment as `PR_LIFECYCLE_PROJECT_ID`. It creates the Status
+and Priority options and Deadline field
 without enrolling, assigning, labeling, or commenting on any PR. Repeating setup
 recovers partial creation and preserves options on an existing populated board.
 If multiple same-title boards exist, set the intended Project ID explicitly.
@@ -219,9 +271,10 @@ For a manually created Project, the required fields are:
 | Field | Type/options |
 | --- | --- |
 | Deadline | Date |
+| Priority | Single select: P0, P1, P2, P3 |
 | Status | Single select: Unassigned, Draft, Requested change, CI failure, Pending reviews, CI running, Merge conflict, Checking, Merge blocked, Blocked, Ready to merge, Merged, Closed |
 
-Setup saves a **PR queue** table view showing only Title, Assignees, Status, and
+Setup saves a **PR queue** table view showing Title, Assignees, Priority, Status, and
 Deadline. It reuses the first view on an empty board; on populated boards it
 creates or updates its named view and preserves other views. The worker never
 edits milestones. A database is bound to its repository and first live Project;

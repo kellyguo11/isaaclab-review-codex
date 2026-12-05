@@ -72,6 +72,22 @@ def deadline(record: dict, config: dict) -> dt.datetime:
     return timestamp(record["deadline_at"])
 
 
+def seed_priority(pr: dict) -> str | None:
+    """Seed human priority from confirmed labels; model proposals never activate work."""
+    confirmed = [value for value in PRIORITIES if any(label["name"] == f"priority:{value}" for label in pr["labels"])]
+    if not confirmed:
+        return "P2"
+    return confirmed[0] if len(confirmed) == 1 else None
+
+
+def priority_rank(value: str | None) -> int:
+    return PRIORITIES.index(value) if value in PRIORITIES else len(PRIORITIES)
+
+
+def active_priority(value: str | None, config: dict) -> bool:
+    return priority_rank(value) <= PRIORITIES.index(config["max_work_priority"])
+
+
 def workflow_status(pr: dict, facts: dict) -> str:
     """Select the first actionable gate using GitHub's effective review and merge decisions."""
     if pr["state"] != "open":
@@ -104,7 +120,8 @@ def project_plan(repository: str) -> dict:
     return {
         "title": "Isaac Lab PR Queue",
         "repository": repository,
-        "columns": ["Title", "Assignees", "Status", "Deadline"],
+        "columns": ["Title", "Assignees", "Priority", "Status", "Deadline"],
+        "priority_options": list(PRIORITIES),
         "status_options": list(STATUSES),
         "deadline_field": {"name": "Deadline", "type": "DATE"},
     }
@@ -461,6 +478,31 @@ class GitHub:
                 write=True,
                 project=self.project_id,
             )
+        priority = fields.get("Priority")
+        if priority is not None and "options" not in priority:
+            raise ValueError("Project needs a single-select field named Priority.")
+        options = list(priority["options"]) if priority else []
+        missing = [name for name in PRIORITIES if name not in {option["name"] for option in options}]
+        options.extend({"name": name, "color": "GRAY", "description": ""} for name in missing)
+        if priority is None:
+            self.graphql(
+                """mutation($project:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]!) {
+                  createProjectV2Field(input:{projectId:$project,name:"Priority",dataType:SINGLE_SELECT,
+                    singleSelectOptions:$options}) { projectV2Field { ... on ProjectV2SingleSelectField { id } } }
+                }""",
+                write=True,
+                project=self.project_id,
+                options=options,
+            )
+        elif missing:
+            self.graphql(
+                """mutation($field:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]!) {
+                  updateProjectV2Field(input:{fieldId:$field,singleSelectOptions:$options}) { projectV2Field { ... on ProjectV2SingleSelectField { id } } }
+                }""",
+                write=True,
+                field=priority["id"],
+                options=options,
+            )
         self.check_project(force=True, check_workflows=False)
         views = []
         after = None
@@ -542,6 +584,9 @@ class GitHub:
         available = {item["name"] for item in self.fields.get("Status", {}).get("options", [])}
         if not set(STATUSES) <= available:
             raise ValueError(f"Project Status needs options {STATUSES}.")
+        available = {item["name"] for item in self.fields.get("Priority", {}).get("options", [])}
+        if not set(PRIORITIES) <= available:
+            raise ValueError(f"Project Priority needs options {PRIORITIES}.")
         workflows = node["workflows"]
         self.enabled_workflows = [item["name"] for item in workflows["nodes"] if item["enabled"]]
         if check_workflows and (self.enabled_workflows or workflows["pageInfo"]["hasNextPage"]):
@@ -568,8 +613,28 @@ class GitHub:
             for id_, item in zip(batch, data["nodes"], strict=True):
                 self.project_items[id_] = item
 
+    def priority(self, pr: dict, record: dict) -> str | None:
+        """Read the human-owned board field before choosing work for this tracking pass."""
+        item = self.project_items.get(record.get("item_id"))
+        if item and "Priority" in self.fields:
+            field = self.fields["Priority"]
+            option = next(
+                (
+                    value.get("optionId")
+                    for value in item["fieldValues"]["nodes"]
+                    if value.get("field", {}).get("id") == field["id"]
+                ),
+                None,
+            )
+            if option is not None:
+                return next((value["name"] for value in field["options"] if value["id"] == option), None)
+            if record.get("priority_initialized"):
+                return None
+        return record.get("priority") if record.get("priority_initialized") else seed_priority(pr)
+
     def project(self, pr: dict, record: dict, config: dict) -> None:
-        if not record.get("item_id"):
+        created = not record.get("item_id")
+        if created:
             result = self.graphql(
                 """mutation($project:ID!,$content:ID!) {
               addProjectV2ItemById(input:{projectId:$project,contentId:$content}) { item { id } }
@@ -606,6 +671,18 @@ class GitHub:
             )
         current = {value["field"]["id"]: value for value in item["fieldValues"]["nodes"] if "field" in value}
         values = {"Deadline": {"date": deadline(record, config).date().isoformat()}}
+        priority = self.fields["Priority"]
+        option = current.get(priority["id"], {}).get("optionId")
+        selected = next((value["name"] for value in priority["options"] if value["id"] == option), None)
+        if option is None and (created or not record.get("priority_initialized")):
+            selected = record.get("priority") if record.get("priority_initialized") else seed_priority(pr)
+            if selected is not None:
+                values["Priority"] = {
+                    "singleSelectOptionId": next(
+                        value["id"] for value in priority["options"] if value["name"] == selected
+                    )
+                }
+        record["priority"] = selected
         status = self.fields["Status"]
         old_status = current.get(status["id"], {}).get("optionId")
         options = {option["name"]: option["id"] for option in status["options"]}
@@ -633,6 +710,7 @@ class GitHub:
                 value=value,
             )
         record["status"] = desired
+        record["priority_initialized"] = True
 
 
 def proposal_schema(config: dict) -> dict:
@@ -847,16 +925,21 @@ class TriageWorker:
         for item in items:
             record = store.pull(item["number"])
             if (
-                record.get("observed_updated_at")
+                not item.get("priority_deferred")
+                and not item.get("work_paused")
+                and active_priority(record.get("priority", "P2"), self.config)
+                and record.get("observed_updated_at")
                 and (
                     record.get("triaged_updated") != record["observed_updated_at"]
                     or record.get("triage_policy") != policy
                 )
                 and record.get("triage_retry_at", 0) <= now.timestamp()
             ):
-                candidates.append((record.get("triage_attempted_at", 0), item["number"]))
+                candidates.append(
+                    (priority_rank(record.get("priority")), record.get("triage_attempted_at", 0), item["number"])
+                )
         if candidates:
-            _, self.number = min(candidates)
+            _, _, self.number = min(candidates)
             record = store.pull(self.number)
             record["triage_attempted_at"] = now.timestamp()
             store.save(self.number, record)
@@ -869,9 +952,10 @@ class TriageWorker:
         api = GitHub(self.runtime.repository, provider, None)
         with contextlib.closing(Store(self.state_path, self.runtime.repository)) as store:
             pr = api.pull(number)
-            if pr["state"] != "open":
+            record = store.pull(number)
+            if pr["state"] != "open" or not active_priority(record.get("priority", "P2"), self.config):
                 return {}
-            return triage_update(api, store, self.config, self.runtime, pr, store.pull(number), dt.datetime.now(UTC))
+            return triage_update(api, store, self.config, self.runtime, pr, record, dt.datetime.now(UTC))
 
 
 def choose_chauffeur(
@@ -891,7 +975,8 @@ def choose_chauffeur(
     recent = dict.fromkeys(roster, 0)
     canonical = {login.lower(): login for login in roster}
     for item in pulls:
-        if item["state"] != "open":
+        priority = records.get(item["number"], {}).get("priority", seed_priority(item))
+        if item["state"] != "open" or not active_priority(priority, config):
             continue
         for assignee in item["assignees"]:
             login = canonical.get(assignee["login"].lower())
@@ -904,6 +989,7 @@ def choose_chauffeur(
             login
             and item.get("status") == "pending"
             and reserved
+            and active_priority(records.get(reserved["number"], {}).get("priority", seed_priority(reserved)), config)
             and login.lower() not in {value["login"].lower() for value in reserved["assignees"]}
         ):
             active[login] += max(item["weight"], effort(reserved, config))
@@ -955,7 +1041,14 @@ def assign_new_pulls(
             or (pr["assignees"] and number not in pending)
         ):
             continue
-        decision = {"number": number, "enrolled": True, "chauffeur": None}
+        priority = records[number].get("priority") if records[number].get("priority_initialized") else seed_priority(pr)
+        decision = {
+            "number": number,
+            "enrolled": True,
+            "chauffeur": None,
+            "priority": priority,
+            "priority_deferred": not active_priority(priority, config),
+        }
         decisions[number] = decision
         record = records[number]
         reservation = pending.get(number)
@@ -1088,6 +1181,7 @@ def reconcile(
         "warnings": [],
         "new_pr_assignment_attempts": 0,
         "full_reconciliation": full_reconciliation,
+        "max_work_priority": config["max_work_priority"],
     }
     assignments_left = config["max_backlog_assignments_per_poll"]
     backlog_limit_today = config["backlog_prs_per_day"]
@@ -1136,19 +1230,30 @@ def reconcile(
         )
         return summary
     project_ready = True
-    if apply and existing_project:
+    if (apply and existing_project) or (not apply and getattr(api, "project_id", None)):
         try:
             api.check_project()
         except (RuntimeError, ValueError) as error:
             summary["errors"].append(f"Project synchronization unavailable: {error}")
             project_ready = False
 
+    scoped = [pr for pr in pulls if not only_prs or pr["number"] in only_prs]
+    if project_ready and getattr(api, "project_id", None):
+        try:
+            api.refresh_project_items([records[pr["number"]] for pr in scoped])
+        except (RuntimeError, ValueError) as error:
+            project_ready = False
+            summary["errors"].append(f"Project status unavailable: {error}")
+    for pr in scoped:
+        records[pr["number"]]["priority"] = api.priority(pr, records[pr["number"]])
+    work_paused = apply and not project_ready
+    summary["priority_work_paused"] = work_paused
+
     def queue_order(pr: dict) -> tuple:
         labels = {item["name"] for item in pr["labels"]}
-        priorities = [index for index, value in enumerate(PRIORITIES) if f"priority:{value}" in labels]
         waiting_backlog = timestamp(pr["created_at"]) < launch and not records[pr["number"]].get("enrolled_at")
         return (
-            priorities[0] if len(priorities) == 1 else 2,
+            priority_rank(records[pr["number"]].get("priority")),
             waiting_backlog,
             "lifecycle:enroll" not in labels,
             pr["created_at"],
@@ -1173,6 +1278,8 @@ def reconcile(
                 if timestamp(pr["created_at"]) < launch
                 and not records[pr["number"]].get("enrolled_at")
                 and (not only_prs or pr["number"] in only_prs)
+                and active_priority(records[pr["number"]].get("priority"), config)
+                and not work_paused
                 and (
                     any(label["name"] == "lifecycle:enroll" for label in pr["labels"])
                     or (config["auto_enroll_backlog"] and backlog_limit == 0)
@@ -1198,12 +1305,6 @@ def reconcile(
         summary["errors"].append(f"Review/CI status unavailable: {error}")
     for pr in workflow_pulls:
         records[pr["number"]]["workflow"] = facts.get(pr["number"], {})
-    if apply and project_ready:
-        try:
-            api.refresh_project_items([records[pr["number"]] for pr in workflow_pulls])
-        except (RuntimeError, ValueError) as error:
-            project_ready = False
-            summary["errors"].append(f"Project status unavailable: {error}")
     # Only current workload and this pass's admitted/report candidates need size requests.
     roster = {login.lower() for login in config["chauffeurs"]}
     for index, pr in enumerate(pulls):
@@ -1213,7 +1314,10 @@ def reconcile(
             or pr["number"] in report_numbers
             or record.get("enrolled_at")
             or timestamp(pr["created_at"]) >= launch
-            or any(item["login"].lower() in roster for item in pr["assignees"])
+            or (
+                active_priority(record.get("priority", seed_priority(pr)), config)
+                and any(item["login"].lower() in roster for item in pr["assignees"])
+            )
         )
         if not relevant:
             continue
@@ -1252,6 +1356,12 @@ def reconcile(
                 if pending["login"].lower() not in eligible:
                     continue
                 legacy = timestamp(current["created_at"]) < launch
+                if legacy and work_paused:
+                    continue
+                priority = api.priority(current, records.get(pending["number"], store.pull(pending["number"])))
+                if legacy and not active_priority(priority, config):
+                    store.finish(pending["id"], "cancelled")
+                    continue
                 if legacy and backlog_assignments >= backlog_limit_today:
                     continue
                 author = (current.get("user") or {}).get("login", "").lower()
@@ -1341,9 +1451,14 @@ def reconcile(
         record["closed"] = False
         result = {"number": number, "enrolled": admitted, "chauffeur": None}
         result.update(new_decisions.get(number, {}))
+        result.update(
+            priority=record.get("priority"),
+            priority_deferred=not active_priority(record.get("priority"), config),
+            work_paused=work_paused,
+        )
         try:
             changed = record.get("triaged_updated") != pr["updated_at"] or record.get("triage_policy") != policy
-            if use_llm and changed and remaining > 0:
+            if use_llm and not work_paused and not result["priority_deferred"] and changed and remaining > 0:
                 remaining -= 1
                 try:
                     if int(store.meta(f"model-calls:{now.date()}") or 0) >= config["max_model_calls_per_day"]:
@@ -1435,7 +1550,12 @@ def reconcile(
                 record["owned_priority"] = "priority:proposed:P2"
             pending_numbers = {item["number"] for item in store.allocations(pending=True)}
             legacy = timestamp(pr["created_at"]) < launch
-            can_assign = assignments_left > 0 and (not legacy or backlog_assignments < backlog_limit_today)
+            can_assign = (
+                not result["priority_deferred"]
+                and not work_paused
+                and assignments_left > 0
+                and (not legacy or backlog_assignments < backlog_limit_today)
+            )
             if legacy and not pr["assignees"] and number not in pending_numbers and can_assign:
                 cursor = int(store.meta("cursor") or 0) if apply else preview_cursor
                 login = choose_chauffeur(
@@ -1518,7 +1638,13 @@ def reconcile(
                 if project_ready:
                     api.project(pr, record, config)
                     result["status"] = record.get("status", result["status"])
-                if proposal and record.get("brief") and record.get("published_hash") != record.get("context_hash"):
+                if (
+                    not result["priority_deferred"]
+                    and not work_paused
+                    and proposal
+                    and record.get("brief")
+                    and record.get("published_hash") != record.get("context_hash")
+                ):
                     if current_proposal(api.pull(number), record):
                         api.brief(pr, record["brief"])
                         record["published_hash"] = record["context_hash"]
@@ -1553,7 +1679,7 @@ def validate_config(config: dict) -> None:
     required = set(json.loads(Path(__file__).with_name("lifecycle.json").read_text()))
     if not isinstance(config, dict) or set(config) != required:
         raise ValueError(
-            "Policy keys must match lifecycle.json; replace obsolete max_active_prs/max_assignments_per_poll settings."
+            "Policy keys must match lifecycle.json, including max_work_priority; replace obsolete max_active_prs/max_assignments_per_poll settings."
         )
     roster = config["chauffeurs"]
     if (
@@ -1578,6 +1704,8 @@ def validate_config(config: dict) -> None:
             raise ValueError(f"Invalid integer policy setting: {name}.")
     if type(config["auto_enroll_backlog"]) is not bool:
         raise ValueError("auto_enroll_backlog must be a boolean.")
+    if config["max_work_priority"] not in PRIORITIES:
+        raise ValueError(f"max_work_priority must be one of {PRIORITIES}.")
     confidence = config["minimum_confidence"]
     if type(confidence) not in (float, int) or not 0 <= confidence <= 1:
         raise ValueError("minimum_confidence must be between zero and one.")
@@ -1655,7 +1783,7 @@ def healthcheck(report: Path, maximum_age: int) -> dict:
 
 def preflight(api: GitHub, config: dict) -> dict:
     """Verify real App grants and Project schema without mutating PRs or the Project."""
-    result = {"errors": [], "warnings": [], "project": api.project_id}
+    result = {"errors": [], "warnings": [], "project": api.project_id, "max_work_priority": config["max_work_priority"]}
     try:
         api.check_project(force=True)
         api.provider.get_token(write=True)
