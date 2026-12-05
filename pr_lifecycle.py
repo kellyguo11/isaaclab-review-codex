@@ -118,7 +118,7 @@ def project_plan(repository: str) -> dict:
     return {
         "title": "Isaac Lab PR Queue",
         "repository": repository,
-        "columns": ["Title", "Author", "Assignees", "Reviewers", "Priority", "Status", "Deadline", "Overdue"],
+        "columns": ["Title", "PR author", "Assignees", "Reviewers", "Priority", "Status", "Deadline", "Overdue"],
         "priority_options": list(PRIORITIES),
         "status_options": list(STATUSES),
         "deadline_field": {"name": "Deadline", "type": "DATE"},
@@ -655,8 +655,8 @@ class GitHub:
         fields = {field["name"]: field for field in project["fields"]["nodes"] if "name" in field}
         if "Deadline" in fields and fields["Deadline"].get("dataType") != "DATE":
             raise ValueError("Project needs a date field named Deadline.")
-        if "Author" in fields and fields["Author"].get("dataType") != "TEXT":
-            raise ValueError("Project needs a text field named Author.")
+        if "PR author" in fields and fields["PR author"].get("dataType") != "TEXT":
+            raise ValueError("Project needs a text field named PR author.")
         status = fields.get("Status", {})
         if "options" not in status:
             raise ValueError("Project needs a single-select field named Status.")
@@ -683,7 +683,7 @@ class GitHub:
                 field=status["id"],
                 options=options,
             )
-        for name, type_ in (("Deadline", "DATE"), ("Author", "TEXT")):
+        for name, type_ in (("Deadline", "DATE"), ("PR author", "TEXT")):
             if name not in fields:
                 self.graphql(
                     """mutation($project:ID!,$name:String!,$type:ProjectV2CustomFieldType!) {
@@ -807,14 +807,14 @@ class GitHub:
                 if "id" in field
             ]
             columns = list(current or visible)
-            if self.fields["Author"]["id"] not in columns:
+            if self.fields["PR author"]["id"] not in columns:
                 position = columns.index(self.fields["Title"]["id"]) + 1 if self.fields["Title"]["id"] in columns else 0
-                columns.insert(position, self.fields["Author"]["id"])
+                columns.insert(position, self.fields["PR author"]["id"])
             if self.fields["Reviewers"]["id"] not in columns:
                 position = (
                     columns.index(self.fields["Assignees"]["id"]) + 1
                     if self.fields["Assignees"]["id"] in columns
-                    else columns.index(self.fields["Author"]["id"]) + 1
+                    else columns.index(self.fields["PR author"]["id"]) + 1
                 )
                 columns.insert(position, self.fields["Reviewers"]["id"])
             if self.fields["Overdue"]["id"] not in columns:
@@ -866,8 +866,8 @@ class GitHub:
             raise ValueError("Project needs a date field named Deadline.")
         if self.fields.get("Reviewers", {}).get("dataType") != "REVIEWERS":
             raise ValueError("Project needs GitHub's native Reviewers field.")
-        if self.fields.get("Author", {}).get("dataType") != "TEXT":
-            raise ValueError("Project needs a text field named Author.")
+        if self.fields.get("PR author", {}).get("dataType") != "TEXT":
+            raise ValueError("Project needs a text field named PR author.")
         available = {item["name"] for item in self.fields.get("Status", {}).get("options", [])}
         if not set(STATUSES) <= available:
             raise ValueError(f"Project Status needs options {STATUSES}.")
@@ -962,7 +962,7 @@ class GitHub:
             )
         current = {value["field"]["id"]: value for value in item["fieldValues"]["nodes"] if "field" in value}
         values = {
-            "Author": {"text": pr["user"]["login"]},
+            "PR author": {"text": pr["user"]["login"]},
             "Deadline": {"date": deadline(pr, record).date().isoformat()},
         }
         overdue = record.get("overdue") and pr["state"] == "open"

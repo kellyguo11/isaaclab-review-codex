@@ -6,7 +6,8 @@ database, and restart cycle separate from the running reviewer.
 
 The organization board is [Isaac Lab PR Queue](https://github.com/orgs/isaac-sim/projects/21).
 Saved views include [High priority](https://github.com/orgs/isaac-sim/projects/21/views/2)
-and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3), plus **No drafts**.
+and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3), plus
+[No drafts](https://github.com/orgs/isaac-sim/projects/21/views/4).
 The main queue shows open PRs; merged and closed PRs disappear automatically.
 
 ## Policy
@@ -66,11 +67,11 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
 
 ## The board
 
-Show **Title · Author · Assignees · Reviewers · Priority · Status · Deadline · Overdue**.
+Show **Title · PR author · Assignees · Reviewers · Priority · Status · Deadline · Overdue**.
 The linked PR supplies its title, URL, and assignee. The worker synchronizes the
-Author text field from the PR author's GitHub login, independently of its shepherd.
-Group or filter by Assignees to review each shepherd's
-queue; sort by Deadline to find the next merge-or-close decisions. A red **Overdue**
+PR author text field from the PR author's GitHub login, independently of its shepherd.
+Group or filter by Assignees to review each shepherd's queue; sort by Deadline
+to find the next merge-or-close decisions. A red **Overdue**
 flag beside Deadline highlights missed deadlines in every saved view, while
 Status continues to show the review or CI stage. The saved **Overdue** view uses
 `is:open overdue:Overdue` to collect these PRs. Passive backlog can be overdue;
@@ -340,18 +341,18 @@ For a manually created Project, the required fields are:
 
 | Field | Type/options |
 | --- | --- |
-| Author | Text; synchronized from the PR author's GitHub login |
+| PR author | Text; synchronized from the PR author's GitHub login |
 | Reviewers | GitHub's native Reviewers field; maintained by GitHub |
 | Deadline | Date |
 | Priority | Single select: P0, P1, P2, P3 |
 | Overdue | Single select: Overdue (red); blank when on time or resolved |
 | Status | Single select: Unassigned, Draft, Requested change, CI failure, Pending reviews, CI running, Merge conflict, Checking, Merge blocked, Blocked, Ready to merge, Merged, Closed |
 
-Setup saves a **PR queue** table view showing Title, Author, Assignees, Reviewers,
+Setup saves a **PR queue** table view showing Title, PR author, Assignees, Reviewers,
 Priority, Status, Deadline, and Overdue, filtered to `is:open`.
 It reuses the first view on an empty board; on populated
 boards it creates or updates its named view. It also creates or updates the
-**Overdue** and **No drafts** views and adds Author, Reviewers, and Overdue to other
+**Overdue** and **No drafts** views and adds PR author, Reviewers, and Overdue to other
 saved views. It preserves their layouts and filters while excluding merged PRs.
 The worker never edits milestones. A database is
 bound to its repository and first live Project; changing Project requires an

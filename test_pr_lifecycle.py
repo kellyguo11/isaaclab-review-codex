@@ -534,7 +534,7 @@ class ProjectGitHub(FakeGitHub):
         self.field_values = {}
         self.adapter = lifecycle.GitHub("isaac-sim/IsaacLab", None, "PVT_test")
         self.adapter.fields = {
-            "Author": {"id": "Author", "name": "Author", "dataType": "TEXT"},
+            "PR author": {"id": "PR author", "name": "PR author", "dataType": "TEXT"},
             "Reviewers": {"id": "Reviewers", "name": "Reviewers", "dataType": "REVIEWERS"},
             "Deadline": {"id": "Deadline", "name": "Deadline", "dataType": "DATE"},
             "Overdue": {
@@ -675,7 +675,7 @@ def test_overdue_flag_preserves_stage_and_deadline_and_clears_on_resolution(queu
 
 def test_project_status_follows_reviews_and_ci_without_a_push_and_preserves_manual_block(queue):
     api = ProjectGitHub([pull(1, assignees=("Alice",))])
-    api.field_values["Author"] = {"field": {"id": "Author"}, "text": "incorrect-author"}
+    api.field_values["PR author"] = {"field": {"id": "PR author"}, "text": "incorrect-author"}
     state = queue[1]
     stages = [
         ({}, "Pending reviews"),
@@ -694,7 +694,7 @@ def test_project_status_follows_reviews_and_ci_without_a_push_and_preserves_manu
         assert not result["errors"]
         assert api.status == expected
         assert result["items"][0]["status"] == expected
-        assert api.field_values["Author"]["text"] == "contributor"
+        assert api.field_values["PR author"]["text"] == "contributor"
     api.status = "Blocked"  # A shepherd records an external dependency.
     api.pulls[1]["workflow"] = stages[4][0]
     run(api, queue, now=NOW + dt.timedelta(minutes=10))
@@ -1181,7 +1181,7 @@ def test_project_has_one_fixed_deadline_across_policy_changes_and_reopening(queu
     record["enrolled_at"] = NOW.isoformat()
     api.project(pr, record, queue[0])
     assert api.field_values == {
-        "Author": {"field": {"id": "Author"}, "text": "contributor"},
+        "PR author": {"field": {"id": "PR author"}, "text": "contributor"},
         "Deadline": {"field": {"id": "Deadline"}, "date": "2026-12-07"},
         "Priority": {"field": {"id": "Priority"}, "optionId": "P1"},
     }
@@ -1391,7 +1391,7 @@ def test_project_refresh_batches_unchanged_items_including_removed_items(queue, 
                     "fieldValues": {
                         "nodes": [
                             {"field": {"id": "Status"}, "optionId": "Unassigned"},
-                            {"field": {"id": "Author"}, "text": "contributor"},
+                            {"field": {"id": "PR author"}, "text": "contributor"},
                             {"field": {"id": "Deadline"}, "date": "2026-12-07"},
                             {"field": {"id": "Priority"}, "optionId": "P2"},
                         ]
@@ -1540,7 +1540,16 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     assert plan["url"] == "https://github.com/orgs/isaac-sim/projects/42"
     assert plan["id"] == "PVT_test" and plan["activated"] is False
     assert linked == [{"id": "REPO"}]
-    assert plan["columns"] == ["Title", "Author", "Assignees", "Reviewers", "Priority", "Status", "Deadline", "Overdue"]
+    assert plan["columns"] == [
+        "Title",
+        "PR author",
+        "Assignees",
+        "Reviewers",
+        "Priority",
+        "Status",
+        "Deadline",
+        "Overdue",
+    ]
     assert plan["priority_options"] == ["P0", "P1", "P2", "P3"]
     assert plan["view_url"] == "https://github.com/orgs/isaac-sim/projects/42/views/1"
     assert plan["required_actions"] == ["Turn off Project workflow: Item closed"]
