@@ -64,10 +64,13 @@ and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3).
 
 ## The board
 
-Show **Title · Assignees · Priority · Status · Deadline**. The linked PR supplies its
+Show **Title · Assignees · Priority · Status · Deadline · Overdue**. The linked PR supplies its
 title, URL, and assignee. Group or filter by Assignees to review each shepherd's
-queue; sort by Deadline to find the next merge-or-close decisions. The `overdue`
-label highlights missed deadlines without replacing the current stage.
+queue; sort by Deadline to find the next merge-or-close decisions. A red **Overdue**
+flag beside Deadline highlights missed deadlines in every saved view, while
+Status continues to show the review or CI stage. The saved **Overdue** view uses
+`is:open overdue:Overdue` to collect these PRs. Passive backlog rows without a
+Deadline remain unflagged.
 
 ## Priority and active work
 
@@ -151,10 +154,13 @@ Merge blocked states clear when GitHub's gate clears. Closing or merging always
 wins over a hold. Other statuses are maintained automatically. Project edits to
 Deadline are restored from the saved deadline; normal workflow does not extend it.
 
-Deadline is the target for a human merge-or-close decision. Reaching it adds
-`overdue`; it does not grant approval, merge, or close a PR. The shepherd requests
-reviewers, collects approvals, follows up on the author and CI, and makes sure
-the final decision happens by that date. GitHub rulesets remain the merge authority.
+Deadline is the target for a human merge-or-close decision. Once the saved deadline
+has passed, the next full tracking pass sets the red Overdue flag and adds the
+`overdue` PR label. Merging or closing clears both; reopening after the original
+deadline restores them. The worker does not grant approval, merge, or close a PR.
+The shepherd requests reviewers, collects approvals, follows up on the author
+and CI, and makes sure the final decision happens by that date. GitHub rulesets
+remain the merge authority.
 
 ## Hosting
 
@@ -272,9 +278,9 @@ After the grant is accepted, create or resume setup:
 
 This creates **Isaac Lab PR Queue**, linked to `isaac-sim/IsaacLab`, or resumes an
 open organization Project with that exact title. It prints the actual **url**
-and **id**, plus a **view_url** for its five-column table; put the `PVT_...` ID
-in the private environment as `PR_LIFECYCLE_PROJECT_ID`. It creates the Status
-and Priority options and Deadline field
+and **id**, plus a **view_url** for its six-column table and **overdue_view_url**;
+put the `PVT_...` ID in the private environment as `PR_LIFECYCLE_PROJECT_ID`.
+It creates the Status, Priority, and Overdue options and Deadline field
 without enrolling, assigning, labeling, or commenting on any PR. Repeating setup
 recovers partial creation and preserves options on an existing populated board.
 If multiple same-title boards exist, set the intended Project ID explicitly.
@@ -287,14 +293,16 @@ For a manually created Project, the required fields are:
 | --- | --- |
 | Deadline | Date |
 | Priority | Single select: P0, P1, P2, P3 |
+| Overdue | Single select: Overdue (red); blank when on time or resolved |
 | Status | Single select: Unassigned, Draft, Requested change, CI failure, Pending reviews, CI running, Merge conflict, Checking, Merge blocked, Blocked, Ready to merge, Merged, Closed |
 
-Setup saves a **PR queue** table view showing Title, Assignees, Priority, Status, and
-Deadline. It reuses the first view on an empty board; on populated boards it
-creates or updates its named view and preserves other views. The worker never
-edits milestones. A database is bound to its repository and first live Project;
-changing Project requires an explicit item
-migration rather than reusing stale item IDs.
+Setup saves a **PR queue** table view showing Title, Assignees, Priority, Status,
+Deadline, and Overdue. It reuses the first view on an empty board; on populated
+boards it creates or updates its named view. It also creates or updates the
+**Overdue** view and adds the Overdue column to other saved views while preserving
+their filters and layouts. The worker never edits milestones. A database is
+bound to its repository and first live Project; changing Project requires an
+explicit item migration rather than reusing stale item IDs.
 
 Before activation, open the Project's **Workflows** menu and turn off enabled
 built-in workflows listed in setup's `required_actions`. GitHub enables

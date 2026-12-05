@@ -400,6 +400,11 @@ class ProjectGitHub(FakeGitHub):
         self.adapter = lifecycle.GitHub("isaac-sim/IsaacLab", None, "PVT_test")
         self.adapter.fields = {
             "Deadline": {"id": "Deadline", "name": "Deadline", "dataType": "DATE"},
+            "Overdue": {
+                "id": "Overdue",
+                "name": "Overdue",
+                "options": [{"id": "OVERDUE", "name": "Overdue", "color": "RED"}],
+            },
             "Priority": {
                 "id": "Priority",
                 "name": "Priority",
@@ -458,6 +463,8 @@ class ProjectGitHub(FakeGitHub):
             }
         if variables.get("field") == "Status":
             self.status = variables["value"]["singleSelectOptionId"]
+        elif "clearProjectV2ItemFieldValue" in query:
+            self.field_values.pop(variables["field"], None)
         elif "updateProjectV2ItemFieldValue" in query:
             value = variables["value"]
             self.field_values[variables["field"]] = {
@@ -487,6 +494,38 @@ def test_deleted_project_item_recovers_on_next_poll(queue):
     assert api.added == 1
     assert queue[1].pull(1)["item_id"] == "ITEM_new"
     assert api.field_values["Priority"]["optionId"] == "P0"
+
+
+def test_overdue_flag_preserves_stage_and_deadline_and_clears_on_resolution(queue):
+    api = ProjectGitHub([pull(1, assignees=("Alice",))])
+    assert not run(api, queue)["errors"]
+    deadline = queue[1].pull(1)["deadline_at"]
+    due = lifecycle.timestamp(deadline)
+    assert not run(api, queue, now=due)["errors"]
+    assert "Overdue" not in api.field_values
+    result = run(api, queue, now=due + dt.timedelta(seconds=1))
+    assert not result["errors"]
+    assert api.field_values["Overdue"]["optionId"] == "OVERDUE"
+    assert api.status == "Pending reviews" and result["items"][0]["overdue"]
+    assert "overdue" in label_names(api, 1)
+    api.pulls[1]["head"]["sha"] = "new-head"
+    api.pulls[1]["assignees"] = [{"login": "Bob"}]
+    api.pulls[1]["workflow"] = {"checks": "FAILURE"}
+    assert not run(api, queue, now=due + dt.timedelta(hours=1))["errors"]
+    assert api.status == "CI failure" and api.field_values["Overdue"]["optionId"] == "OVERDUE"
+    assert queue[1].pull(1)["deadline_at"] == deadline
+    api.pulls[1].update(state="closed", merged_at=None)
+    assert not run(api, queue, now=due + dt.timedelta(hours=2))["errors"]
+    assert api.status == "Closed" and "Overdue" not in api.field_values
+    assert "overdue" not in label_names(api, 1)
+    api.pulls[1].update(state="open", merged_at=None)
+    assert not run(api, queue, now=due + dt.timedelta(hours=3))["errors"]
+    assert api.field_values["Overdue"]["optionId"] == "OVERDUE"
+    assert queue[1].pull(1)["deadline_at"] == deadline
+    api.pulls[1].update(state="closed", merged_at=(due + dt.timedelta(hours=4)).isoformat())
+    assert not run(api, queue, now=due + dt.timedelta(hours=4))["errors"]
+    assert api.status == "Merged" and "Overdue" not in api.field_values
+    assert "overdue" not in label_names(api, 1)
 
 
 def test_project_status_follows_reviews_and_ci_without_a_push_and_preserves_manual_block(queue):
@@ -1276,11 +1315,11 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
             field["options"] = [{"id": value.get("id", value["name"]), **value} for value in variables["options"]]
             return {}
         if "createProjectV2Field" in query:
-            if 'name:"Priority"' in query:
+            if "name" in variables:
                 fields.append(
                     {
-                        "id": "PRIORITY",
-                        "name": "Priority",
+                        "id": variables["name"].upper(),
+                        "name": variables["name"],
                         "options": [{"id": value["name"], **value} for value in variables["options"]],
                     }
                 )
@@ -1293,11 +1332,12 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
         if "views(first:100" in query:
             return {"node": {"views": {"nodes": views, "pageInfo": {"hasNextPage": False}}}}
         if "createProjectV2View" in query:
+            number = len(views) + 1
             views.append(
                 {
-                    "id": "VIEW_2",
-                    "name": "PR queue",
-                    "number": 2,
+                    "id": f"VIEW_{number}",
+                    "name": "Overdue" if 'name:"Overdue"' in query else "PR queue",
+                    "number": number,
                     "layout": "TABLE_LAYOUT",
                     "filter": "",
                     "configuration": {"visibleFields": {"nodes": [{"id": id_} for id_ in variables["fields"]]}},
@@ -1305,12 +1345,13 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
             )
             return {"createProjectV2View": {"projectV2View": views[-1]}}
         if "updateProjectV2View" in query:
-            views[0].update(
-                name="PR queue",
-                layout="TABLE_LAYOUT",
-                filter="",
+            view = next(view for view in views if view["id"] == variables["view"])
+            view.update(
+                filter=variables.get("filter", ""),
                 configuration={"visibleFields": {"nodes": [{"id": id_} for id_ in variables["fields"]]}},
             )
+            if 'name:"PR queue"' in query:
+                view.update(name="PR queue", layout="TABLE_LAYOUT")
             return {}
         return {
             "repository": {"id": "REPO"},
@@ -1337,7 +1378,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     assert plan["url"] == "https://github.com/orgs/isaac-sim/projects/42"
     assert plan["id"] == "PVT_test" and plan["activated"] is False
     assert linked == [{"id": "REPO"}]
-    assert plan["columns"] == ["Title", "Assignees", "Priority", "Status", "Deadline"]
+    assert plan["columns"] == ["Title", "Assignees", "Priority", "Status", "Deadline", "Overdue"]
     assert plan["priority_options"] == ["P0", "P1", "P2", "P3"]
     assert plan["view_url"] == "https://github.com/orgs/isaac-sim/projects/42/views/1"
     assert plan["required_actions"] == ["Turn off Project workflow: Item closed"]
@@ -1347,8 +1388,12 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
         "PRIORITY",
         "STATUS",
         "DATE",
+        "OVERDUE",
     ]
-    assert len(writes) == 2  # Create Priority and save the five-column view.
+    overdue = next(field for field in fields if field["name"] == "Overdue")
+    assert overdue["options"] == [{"id": "Overdue", "name": "Overdue", "color": "RED", "description": ""}]
+    assert views[1]["filter"] == "is:open overdue:Overdue"
+    assert plan["overdue_view_url"].endswith("/views/2")
     writes.clear()
     api.setup_project()
     assert not writes
@@ -1361,14 +1406,19 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     fields[0]["options"] = [{"id": "MANUAL", "name": "External hold", "color": "GRAY", "description": ""}]
     priority = next(field for field in fields if field["name"] == "Priority")
     priority["options"] = [{"id": "PRIORITY-P0", "name": "P0", "color": "RED", "description": "urgent"}]
+    overdue["options"][0]["color"] = "GRAY"
     api.setup_project()
     assert fields[0]["options"][0]["id"] == "MANUAL"
     assert priority["options"][0]["id"] == "PRIORITY-P0"
     assert {option["name"] for option in priority["options"]} == {"P0", "P1", "P2", "P3"}
+    assert overdue["options"][0]["color"] == "RED" and overdue["options"][0]["id"] == "Overdue"
     views[0]["name"] = "Human view"
+    views[0]["filter"] = "priority:P0"
+    views[0]["configuration"]["visibleFields"]["nodes"] = [{"id": "TITLE"}]
     view = api.setup_project()
-    assert views[0]["name"] == "Human view"
-    assert view["view_url"].endswith("/views/2")
+    assert views[0]["name"] == "Human view" and views[0]["filter"] == "priority:P0"
+    assert views[0]["configuration"]["visibleFields"]["nodes"] == [{"id": "TITLE"}, {"id": "OVERDUE"}]
+    assert view["view_url"].endswith("/views/3")
     writes.clear()
     api.setup_project()
     assert not writes

@@ -120,7 +120,7 @@ def project_plan(repository: str) -> dict:
     return {
         "title": "Isaac Lab PR Queue",
         "repository": repository,
-        "columns": ["Title", "Assignees", "Priority", "Status", "Deadline"],
+        "columns": ["Title", "Assignees", "Priority", "Status", "Deadline", "Overdue"],
         "priority_options": list(PRIORITIES),
         "status_options": list(STATUSES),
         "deadline_field": {"name": "Deadline", "type": "DATE"},
@@ -493,31 +493,35 @@ class GitHub:
                 write=True,
                 project=self.project_id,
             )
-        priority = fields.get("Priority")
-        if priority is not None and "options" not in priority:
-            raise ValueError("Project needs a single-select field named Priority.")
-        options = list(priority["options"]) if priority else []
-        missing = [name for name in PRIORITIES if name not in {option["name"] for option in options}]
-        options.extend({"name": name, "color": "GRAY", "description": ""} for name in missing)
-        if priority is None:
-            self.graphql(
-                """mutation($project:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]!) {
-                  createProjectV2Field(input:{projectId:$project,name:"Priority",dataType:SINGLE_SELECT,
-                    singleSelectOptions:$options}) { projectV2Field { ... on ProjectV2SingleSelectField { id } } }
-                }""",
-                write=True,
-                project=self.project_id,
-                options=options,
-            )
-        elif missing:
-            self.graphql(
-                """mutation($field:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]!) {
-                  updateProjectV2Field(input:{fieldId:$field,singleSelectOptions:$options}) { projectV2Field { ... on ProjectV2SingleSelectField { id } } }
-                }""",
-                write=True,
-                field=priority["id"],
-                options=options,
-            )
+        for name, required in (("Priority", PRIORITIES), ("Overdue", ("Overdue",))):
+            field = fields.get(name)
+            if field is not None and "options" not in field:
+                raise ValueError(f"Project needs a single-select field named {name}.")
+            options = [dict(option) for option in field["options"]] if field else []
+            missing = [value for value in required if value not in {option["name"] for option in options}]
+            options.extend({"name": value, "color": "GRAY", "description": ""} for value in missing)
+            if name == "Overdue":
+                next(option for option in options if option["name"] == "Overdue")["color"] = "RED"
+            if field is None:
+                self.graphql(
+                    """mutation($project:ID!,$name:String!,$options:[ProjectV2SingleSelectFieldOptionInput!]!) {
+                      createProjectV2Field(input:{projectId:$project,name:$name,dataType:SINGLE_SELECT,
+                        singleSelectOptions:$options}) { projectV2Field { ... on ProjectV2SingleSelectField { id } } }
+                    }""",
+                    write=True,
+                    project=self.project_id,
+                    name=name,
+                    options=options,
+                )
+            elif options != field["options"]:
+                self.graphql(
+                    """mutation($field:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]!) {
+                      updateProjectV2Field(input:{fieldId:$field,singleSelectOptions:$options}) { projectV2Field { ... on ProjectV2SingleSelectField { id } } }
+                    }""",
+                    write=True,
+                    field=field["id"],
+                    options=options,
+                )
         self.check_project(force=True, check_workflows=False)
         views = []
         after = None
@@ -541,7 +545,8 @@ class GitHub:
         named = [view for view in views if view["name"] == "PR queue"]
         if len(named) > 1:
             raise ValueError("Multiple PR queue views exist; rename duplicate views before setup.")
-        view = named[0] if named else views[0] if views and not project["items"]["totalCount"] else None
+        fallback = next((candidate for candidate in views if candidate["name"] != "Overdue"), None)
+        view = named[0] if named else fallback if not project["items"]["totalCount"] else None
         visible = [self.fields[name]["id"] for name in plan["columns"]]
         if view is None:
             view = self.graphql(
@@ -568,11 +573,51 @@ class GitHub:
                 view=view["id"],
                 fields=visible,
             )
+        overdue_views = [candidate for candidate in views if candidate["name"] == "Overdue"]
+        if len(overdue_views) > 1:
+            raise ValueError("Multiple Overdue views exist; rename duplicate views before setup.")
+        if overdue_views:
+            overdue_view = overdue_views[0]
+        else:
+            overdue_view = self.graphql(
+                """mutation($project:ID!,$fields:[ID!]!) {
+                  createProjectV2View(input:{projectId:$project,name:"Overdue",layout:TABLE_LAYOUT,
+                    configuration:{visibleFieldIds:$fields}}) { projectV2View { id number } }
+                }""",
+                write=True,
+                project=self.project_id,
+                fields=visible,
+            )["createProjectV2View"]["projectV2View"]
+            views.append(overdue_view)
+        for candidate in views:
+            if candidate["id"] == view["id"]:
+                continue
+            current = [
+                field["id"]
+                for field in candidate.get("configuration", {}).get("visibleFields", {}).get("nodes", [])
+                if "id" in field
+            ]
+            columns = list(current or visible)
+            if self.fields["Overdue"]["id"] not in columns:
+                columns.append(self.fields["Overdue"]["id"])
+            filter_ = "is:open overdue:Overdue" if candidate["id"] == overdue_view["id"] else candidate["filter"]
+            if columns != current or filter_ != candidate.get("filter"):
+                self.graphql(
+                    """mutation($view:ID!,$fields:[ID!]!,$filter:String!) {
+                      updateProjectV2View(input:{viewId:$view,filter:$filter,
+                        configuration:{visibleFieldIds:$fields}}) { projectV2View { id } }
+                    }""",
+                    write=True,
+                    view=candidate["id"],
+                    fields=columns,
+                    filter=filter_,
+                )
         return {
             **plan,
             "id": self.project_id,
             "url": project["url"],
             "view_url": f"{project['url']}/views/{view['number']}",
+            "overdue_view_url": f"{project['url']}/views/{overdue_view['number']}",
             "required_actions": [f"Turn off Project workflow: {name}" for name in self.enabled_workflows],
             "activated": False,
         }
@@ -603,6 +648,8 @@ class GitHub:
         available = {item["name"] for item in self.fields.get("Priority", {}).get("options", [])}
         if not set(PRIORITIES) <= available:
             raise ValueError(f"Project Priority needs options {PRIORITIES}.")
+        if "Overdue" not in {item["name"] for item in self.fields.get("Overdue", {}).get("options", [])}:
+            raise ValueError("Project needs a single-select field named Overdue with an Overdue option.")
         workflows = node["workflows"]
         self.enabled_workflows = [item["name"] for item in workflows["nodes"] if item["enabled"]]
         if check_workflows and (self.enabled_workflows or workflows["pageInfo"]["hasNextPage"]):
@@ -689,6 +736,16 @@ class GitHub:
         values = (
             {"Deadline": {"date": deadline(record, config).date().isoformat()}} if record.get("enrolled_at") else {}
         )
+        overdue = record.get("overdue") and record.get("enrolled_at") and pr["state"] == "open"
+        values["Overdue"] = (
+            {
+                "singleSelectOptionId": next(
+                    option["id"] for option in self.fields["Overdue"]["options"] if option["name"] == "Overdue"
+                )
+            }
+            if overdue
+            else None
+        )
         priority = self.fields["Priority"]
         option = current.get(priority["id"], {}).get("optionId")
         selected = next((value["name"] for value in priority["options"] if value["id"] == option), None)
@@ -713,6 +770,18 @@ class GitHub:
         for name, value in values.items():
             field = self.fields[name]["id"]
             existing = current.get(field, {})
+            if value is None:
+                if existing.get("optionId") is not None:
+                    self.graphql(
+                        """mutation($project:ID!,$item:ID!,$field:ID!) {
+                          clearProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field}) { projectV2Item { id } }
+                        }""",
+                        write=True,
+                        project=self.project_id,
+                        item=item_id,
+                        field=field,
+                    )
+                continue
             if existing.get("date") == value.get("date") and existing.get("optionId") == value.get(
                 "singleSelectOptionId"
             ):
@@ -1447,6 +1516,7 @@ def reconcile(
         try:
             current = api.pull(number)
             if current["state"] != "open" and apply:
+                record["overdue"] = False
                 if record.get("enrolled_at"):
                     deadline(record, config)
                     labels = {item["name"] for item in current["labels"]}
@@ -1661,6 +1731,7 @@ def reconcile(
             else:
                 removals.update(labels & {"overdue"})
             result["overdue"] = overdue
+            record["overdue"] = overdue
             result["deadline"] = record["deadline_at"]
             result["assignees"] = [item["login"] for item in pr["assignees"]]
             result["status"] = workflow_status(pr, record.get("workflow", {}))
