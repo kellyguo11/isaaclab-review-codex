@@ -82,22 +82,32 @@ The initial map follows the maintained Isaac Lab checkout's CODEOWNERS, with
 legacy PhysX paths included. The live repository currently has no CODEOWNERS
 file; this explicit policy is the routing authority until maintainers update it.
 Later matching rules override earlier ones. Changelog fragments do not add
-unrelated review groups. Existing relevant requests win ties, followed by lower
+unrelated review groups. A still-qualified selected pair is preserved across
+pushes. Existing human reviews and relevant requests are preferred before lower
 review workload. Authors and bots are excluded.
 
 Former coassignees keep their review role. Reviewers with unresolved change
 requests are retained, and disjoint ownership areas can require extra specialists
-beyond two. The worker removes unrelated pending requests and the broad
-`isaac-lab-core-team` request after selecting individuals. Other specialist teams
-are preserved. Submitted reviews are never dismissed or deleted. A completed
+beyond two. The worker removes unrelated individual requests. Team requests
+are preserved: repository ruleset 16056339 requires two approvals overall,
+including one from `isaac-lab-core-team`, on main, develop, and release branches.
+The `required_core_review` policy selects from an approved core-reviewer pool
+to satisfy that requirement; an existing core approval already counts. Keep this
+policy current when the repository rules or team membership change. The team
+request represents a required approval group, not a third assigned person.
+Submitted reviews are never dismissed or deleted. A completed
 review counts toward the selected pair; polls and pushes do not repeatedly
 request it again. A lost response is reconciled before retrying.
+The worker uses GitHub's current `requestReviewsByLogin` API and verifies the
+result before releasing coassignees. This updates individuals while preserving
+the required team request.
 
 Unassigned backlog does not receive new review requests before active intake;
 existing requests may be trimmed. Existing assigned PRs and newly admitted work
 can receive the selected reviewers. Each full pass processes up to two participant
 updates, prioritizing multiple assignees. A deployment can import verified cleanup
-results without changing enrollment or intake budgets.
+results without changing enrollment or intake budgets. Failed participant updates
+wait five minutes before retrying so one PR cannot monopolize cleanup.
 
 ## Priority and active work
 
@@ -279,15 +289,10 @@ database. Use an explicit bounded evaluation budget when choosing another databa
 
 ## Project access and preflight
 
-The App needs organization Projects read/write permission and Members read
-permission for removing broad team review requests,
+The App needs organization Projects read/write permission,
 accepted by the `isaac-sim` installation, plus the existing repository Contents
 read, Issues write, and Pull requests write permissions. The installation tokens
 remain scoped to `isaac-sim/IsaacLab`.
-Team cleanup uses a separate token with Members read; ordinary assignment and
-Project tokens do not request it. A missing team grant does not pause new-PR
-ownership. Preflight reports the missing grant, and failed cleanup keeps the
-coassignees and retry intent intact.
 Explicit `--setup-project --apply` also requests repository Contents write for
 creating the repository link, including when resuming an unlinked Project.
 The App must grant that permission during setup; normal worker tokens continue
@@ -295,7 +300,7 @@ to request Contents read only. Workflow-settings queries use the Project write
 grant even though those queries make no changes.
 
 An organization admin can enable **Organization permissions → Projects → Read
-and write** and **Members → Read-only** in the [GitHub App settings](https://github.com/organizations/isaac-sim/settings/apps/isaaclab-review-bot/permissions)
+and write** in the [GitHub App settings](https://github.com/organizations/isaac-sim/settings/apps/isaaclab-review-bot/permissions)
 and approve the change in the [installation settings](https://github.com/organizations/isaac-sim/settings/installations).
 Updating only the App declaration is insufficient: the installation must accept
 the new grant. Existing reviewer operation does not need this Project grant.

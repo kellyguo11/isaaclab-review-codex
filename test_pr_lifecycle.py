@@ -73,25 +73,22 @@ class FakeGitHub:
         number = int(path.split("/")[-2])
         return copy.deepcopy(self.reviews.get(number, []))
 
-    def request(self, path, method="GET", payload=None, **kwargs):
+    def request(self, path, method="GET", payload=None):
         number = int(path.split("/")[-2])
         pr = self.pulls[number]
         self.review_requests.append((number, method, path, payload))
-        if path.endswith("requested_reviewers"):
-            if method == "POST":
-                pr["requested_reviewers"].extend({"login": login} for login in payload["reviewers"])
-            else:
-                pr["requested_reviewers"] = [
-                    item for item in pr["requested_reviewers"] if item["login"] not in payload["reviewers"]
-                ]
-                pr["requested_teams"] = [
-                    item for item in pr["requested_teams"] if item["slug"] not in payload["team_reviewers"]
-                ]
-        elif path.endswith("assignees") and method == "DELETE":
+        if path.endswith("assignees") and method == "DELETE":
             pr["assignees"] = [item for item in pr["assignees"] if item["login"] not in payload["assignees"]]
         else:
             raise AssertionError((path, method))
         return copy.deepcopy(pr)
+
+    def graphql(self, query, **variables):
+        assert "requestReviewsByLogin" in query and variables["write"] and not variables["use_project_token"]
+        pr = next(pr for pr in self.pulls.values() if pr["node_id"] == variables["pull"])
+        self.review_requests.append((pr["number"], "POST", "graphql", variables))
+        pr["requested_reviewers"] = [{"login": login} for login in variables["reviewers"]]
+        return {"requestReviewsByLogin": {"pullRequest": {"id": pr["node_id"]}}}
 
     def check_project(self):
         pass
@@ -190,6 +187,7 @@ def queue(tmp_path):
     config["max_backlog_assignments_per_poll"] = 100
     config["max_work_priority"] = "P3"
     config["reviewer_rules"] = [["^", ["Alice", "Bob", "Carol", "Dave"]]]
+    config["required_core_review"] = {"branches": "^main$", "reviewers": ["Alice", "Bob", "Carol", "Dave"]}
     state = lifecycle.Store(tmp_path / "lifecycle.sqlite3", config["repository"])
     state.set_meta("launch_at", "2026-11-29T12:00:00+00:00")
     yield config, state
@@ -208,37 +206,37 @@ def label_names(api, number):
 
 
 def test_participant_cleanup_moves_coassignees_to_two_relevant_reviewers_without_repeated_requests(queue):
-    class BoundedReviewerService(FakeGitHub):
-        def request(self, path, method="GET", payload=None, **kwargs):
-            if method == "DELETE" and len(payload.get("reviewers", [])) > 5:
-                raise RuntimeError("Review cleanup exceeded the server execution budget")
-            return super().request(path, method, payload, **kwargs)
-
-    queue[0]["reviewer_rules"].append(["/sensors/", ["Carol", "Dave"]])
-    api = BoundedReviewerService([pull(1, author="Dave", assignees=("Alice", "Bob"))])
+    queue[0]["reviewer_rules"].append(["/sensors/", ["Carol", "Dave", "Erin"]])
+    queue[0]["required_core_review"]["reviewers"] = ["Alice", "Frank"]
+    api = FakeGitHub([pull(1, author="Dave", assignees=("Alice", "Bob"))])
     api.pulls[1]["requested_reviewers"] = [
         {"login": login} for login in ("Carol", "Alice", *(f"Unrelated{i}" for i in range(11)))
     ]
     api.pulls[1]["requested_teams"] = [{"slug": "isaac-lab-core-team"}]
     api.reviews[1] = [{"user": {"login": "Carol", "type": "User"}, "state": "APPROVED"}]
+    api.reviews[1].append({"user": {"login": "Alice", "type": "User"}, "state": "APPROVED"})
     result = run(api, queue)
     assert not result["errors"]
     assert api.pulls[1]["assignees"] == [{"login": "Alice"}]
     assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Bob", "Carol"}
-    assert not api.pulls[1]["requested_teams"]
-    assert api.review_requests[0][1] == "POST" and api.review_requests[-1][2].endswith("assignees")
+    assert api.pulls[1]["requested_teams"] == [{"slug": "isaac-lab-core-team"}]
+    assert api.review_requests[0][1] == "POST"
+    assert next(i for i, call in enumerate(api.review_requests) if call[2].endswith("assignees")) > 0
     api.reviews[1].append({"user": {"login": "Bob", "type": "User"}, "state": "APPROVED"})
     api.pulls[1]["requested_reviewers"] = []
+    api.pulls[99] = pull(99, old=True)
+    api.pulls[99]["requested_reviewers"] = [{"login": "Carol"}]
     calls = len(api.review_requests)
-    assert not run(api, queue)["errors"]
+    assert not run(api, queue, only_prs={1})["errors"]
     api.pulls[1]["head"]["sha"] = "next-head"
-    assert not run(api, queue)["errors"]
+    assert not run(api, queue, only_prs={1})["errors"]
     assert len(api.review_requests) == calls
     assert set(queue[1].pull(1)["participants"]["reviewers"]) == {"Bob", "Carol"}
 
 
 def test_participant_cleanup_keeps_specialists_and_unresolved_reviewers_without_dismissing_reviews(queue):
     queue[0]["reviewer_rules"].extend([["^camera/", ["Carol"]], ["^physics/", ["Dave"]]])
+    queue[0]["required_core_review"]["reviewers"] = ["Frank", "Grace"]
     api = FakeGitHub([pull(1, assignees=("Alice", "Bob"))])
     api.files = lambda number: [{"filename": "camera/a.py"}, {"filename": "physics/b.py"}]
     api.pulls[1]["requested_reviewers"] = [{"login": "Eve"}, {"login": "Unrelated"}]
@@ -248,7 +246,7 @@ def test_participant_cleanup_keeps_specialists_and_unresolved_reviewers_without_
     ]
     assert not run(api, queue)["errors"]
     plan = queue[1].pull(1)["participants"]
-    assert plan["specialized"] and set(plan["reviewers"]) == {"Bob", "Carol", "Dave", "Eve"}
+    assert plan["specialized"] and set(plan["reviewers"]) == {"Bob", "Carol", "Dave", "Eve", "Frank"}
     assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == set(plan["reviewers"])
     assert api.reviews[1][0]["state"] == "CHANGES_REQUESTED"
 
@@ -257,9 +255,9 @@ def test_lost_review_request_response_preserves_assignees_and_retries_without_du
     class LostResponse(FakeGitHub):
         lose_review_response = True
 
-        def request(self, path, method="GET", payload=None, **kwargs):
-            response = super().request(path, method, payload, **kwargs)
-            if method == "POST" and self.lose_review_response:
+        def graphql(self, query, **variables):
+            response = super().graphql(query, **variables)
+            if self.lose_review_response:
                 self.lose_review_response = False
                 raise RuntimeError("Review request response lost")
             return response
@@ -268,8 +266,11 @@ def test_lost_review_request_response_preserves_assignees_and_retries_without_du
     api.pulls[1]["requested_reviewers"] = [{"login": "Unrelated"}]
     assert any("response lost" in error for error in run(api, queue)["errors"])
     assert api.pulls[1]["assignees"] == [{"login": "Alice"}, {"login": "Bob"}]
-    assert any(item["login"] == "Unrelated" for item in api.pulls[1]["requested_reviewers"])
+    assert {item["login"] for item in api.pulls[1]["requested_reviewers"]} == {"Bob", "Carol"}
+    calls = len(api.review_requests)
     assert not run(api, queue)["errors"]
+    assert len(api.review_requests) == calls
+    assert not run(api, queue, now=NOW + dt.timedelta(minutes=6))["errors"]
     assert api.pulls[1]["assignees"] == [{"login": "Alice"}]
     assert len([call for call in api.review_requests if call[1] == "POST"]) == 1
 
@@ -571,6 +572,8 @@ class ProjectGitHub(FakeGitHub):
         self.adapter.graphql = self.graphql
 
     def graphql(self, query, **variables):
+        if "requestReviewsByLogin" in query:
+            return super().graphql(query, **variables)
         if "fields(first:100)" in query:
             assert variables.get("write") is True, "Workflow settings require the Project write grant"
             return {
@@ -1274,15 +1277,13 @@ def test_full_reconciliation_assigns_new_pr_before_legacy_scan_and_project_failu
     assert not api.projects
 
 
-def test_repository_assignment_uses_its_own_scope_when_project_or_team_authentication_fails(monkeypatch):
+def test_repository_assignment_uses_its_own_scope_when_project_authentication_fails(monkeypatch):
     def project_token(*args, **kwargs):
         raise RuntimeError("Project permission revoked")
 
     repository = SimpleNamespace(get_token=lambda **kwargs: "repository-token")
     project = SimpleNamespace(get_token=project_token)
-    api = lifecycle.GitHub(
-        "isaac-sim/IsaacLab", repository, "PVT_test", project_provider=project, team_provider=project
-    )
+    api = lifecycle.GitHub("isaac-sim/IsaacLab", repository, "PVT_test", project_provider=project)
     calls = []
 
     def request(url, token, **kwargs):
@@ -1292,8 +1293,6 @@ def test_repository_assignment_uses_its_own_scope_when_project_or_team_authentic
     monkeypatch.setattr(lifecycle.review, "_request_json", request)
     with pytest.raises(RuntimeError, match="permission revoked"):
         api.graphql("query { viewer { login } }")
-    with pytest.raises(RuntimeError, match="permission revoked"):
-        api.request(f"{api.root}/pulls/1/requested_reviewers", "DELETE", {}, team_review=True)
     assert api.assign(1, "Alice")["assignees"] == [{"login": "Alice"}]
     assert calls == [("https://api.github.com/repos/isaac-sim/IsaacLab/issues/1/assignees", "repository-token")]
 
