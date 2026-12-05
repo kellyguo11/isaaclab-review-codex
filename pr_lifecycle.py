@@ -25,6 +25,7 @@ import urllib.parse
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import automated_review as review
 import local_review_bot as bot
@@ -263,12 +264,29 @@ def compact_labels(pr: dict, record: dict, config: dict, proposal: dict | None =
     return desired
 
 
+def this_week_filter(now: dt.datetime) -> str:
+    """Filter PR opening dates to the current Monday-based Los Angeles week."""
+    local = now.astimezone(ZoneInfo("America/Los_Angeles"))
+    monday = local.date() - dt.timedelta(days=local.weekday())
+    return f"is:open created:>={monday.isoformat()}"
+
+
 def project_plan(repository: str) -> dict:
     """Describe board setup independently of credentials or queue activation."""
     return {
         "title": "Isaac Lab PR Queue",
         "repository": repository,
-        "columns": ["Title", "PR author", "Assignees", "Reviewers", "Priority", "Status", "Deadline", "Overdue"],
+        "columns": [
+            "Title",
+            "PR author",
+            "Assignees",
+            "Reviewers",
+            "Priority",
+            "Status",
+            "Deadline",
+            "Overdue",
+            "Created",
+        ],
         "priority_options": list(PRIORITIES),
         "status_options": list(STATUSES),
         "deadline_field": {"name": "Deadline", "type": "DATE"},
@@ -488,6 +506,7 @@ class GitHub:
         self.fields: dict[str, Any] = {}
         self.known_labels: set[str] | None = None
         self.labels_written_at = 0.0
+        self.week_view_filter: str | None = None
         self.assignees: set[str] = set()
         self.assignees_checked = 0.0
         self.project_fields_checked = 0.0
@@ -911,7 +930,13 @@ class GitHub:
         named = [view for view in views if view["name"] == "PR queue"]
         if len(named) > 1:
             raise ValueError("Multiple PR queue views exist; rename duplicate views before setup.")
-        fallback = next((candidate for candidate in views if candidate["name"] not in {"Overdue", "No drafts"}), None)
+        filters = {
+            "Overdue": "is:open overdue:Overdue",
+            "No drafts": "is:open -is:draft",
+            "This week": this_week_filter(dt.datetime.now(UTC)),
+            "Drafts": "is:open is:draft",
+        }
+        fallback = next((candidate for candidate in views if candidate["name"] not in filters), None)
         view = named[0] if named else fallback if not project["items"]["totalCount"] else None
         visible = [self.fields[name]["id"] for name in plan["columns"]]
         if view is None:
@@ -941,7 +966,6 @@ class GitHub:
                 filter="is:open",
             )
         managed_views = {}
-        filters = {"Overdue": "is:open overdue:Overdue", "No drafts": "is:open -is:draft"}
         for name in filters:
             matches = [candidate for candidate in views if candidate["name"] == name]
             if len(matches) > 1:
@@ -982,6 +1006,8 @@ class GitHub:
                 columns.insert(position, self.fields["Reviewers"]["id"])
             if self.fields["Overdue"]["id"] not in columns:
                 columns.append(self.fields["Overdue"]["id"])
+            if self.fields["Created"]["id"] not in columns:
+                columns.append(self.fields["Created"]["id"])
             filter_ = filters.get(candidate["name"], candidate.get("filter") or "")
             if "is:open" not in filter_.split() and "-is:merged" not in filter_.split():
                 filter_ = f"{filter_} -is:merged".strip()
@@ -1003,9 +1029,44 @@ class GitHub:
             "view_url": f"{project['url']}/views/{view['number']}",
             "overdue_view_url": f"{project['url']}/views/{managed_views['Overdue']['number']}",
             "no_drafts_view_url": f"{project['url']}/views/{managed_views['No drafts']['number']}",
+            "this_week_view_url": f"{project['url']}/views/{managed_views['This week']['number']}",
+            "drafts_view_url": f"{project['url']}/views/{managed_views['Drafts']['number']}",
             "required_actions": [f"Turn off Project workflow: {name}" for name in self.enabled_workflows],
             "activated": False,
         }
+
+    def refresh_week_view(self, now: dt.datetime) -> None:
+        """Advance the saved calendar-week filter once per week without changing other views."""
+        desired = this_week_filter(now)
+        if self.week_view_filter == desired:
+            return
+        views = []
+        after = None
+        while True:
+            page = self.graphql(
+                """query($id:ID!,$after:String) { node(id:$id) { ... on ProjectV2 {
+                  views(first:100,after:$after) { nodes { id name filter }
+                    pageInfo { hasNextPage endCursor } }
+                } } }""",
+                id=self.project_id,
+                after=after,
+            )["node"]["views"]
+            views.extend(view for view in page["nodes"] if view["name"] == "This week")
+            if not page["pageInfo"]["hasNextPage"]:
+                break
+            after = page["pageInfo"]["endCursor"]
+        if len(views) != 1:
+            raise ValueError("Project needs exactly one This week view; run --setup-project.")
+        if views[0]["filter"] != desired:
+            self.graphql(
+                """mutation($view:ID!,$filter:String!) {
+                  updateProjectV2View(input:{viewId:$view,filter:$filter}) { projectV2View { id } }
+                }""",
+                write=True,
+                view=views[0]["id"],
+                filter=desired,
+            )
+        self.week_view_filter = desired
 
     def check_project(self, *, force: bool = False, check_workflows: bool = True) -> None:
         if not force and self.project_fields_checked and time.monotonic() - self.project_fields_checked < 3600:
@@ -1031,6 +1092,8 @@ class GitHub:
             raise ValueError("Project needs GitHub's native Reviewers field.")
         if self.fields.get("PR author", {}).get("dataType") != "TEXT":
             raise ValueError("Project needs a text field named PR author.")
+        if self.fields.get("Created", {}).get("dataType") != "CREATED":
+            raise ValueError("Project needs GitHub's native Created field.")
         available = {item["name"] for item in self.fields.get("Status", {}).get("options", [])}
         if not set(STATUSES) <= available:
             raise ValueError(f"Project Status needs options {STATUSES}.")
@@ -1746,6 +1809,11 @@ def reconcile(
         records[pr["number"]]["priority"] = api.priority(pr, records[pr["number"]])
     work_paused = apply and not project_ready
     summary["priority_work_paused"] = work_paused
+    if apply and project_ready and getattr(api, "project_id", None):
+        try:
+            api.refresh_week_view(now)
+        except (RuntimeError, ValueError) as error:
+            summary["errors"].append(f"This week view unavailable: {error}")
 
     def queue_order(pr: dict) -> tuple:
         labels = {item["name"] for item in pr["labels"]}

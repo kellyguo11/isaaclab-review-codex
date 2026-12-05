@@ -96,6 +96,9 @@ class FakeGitHub:
     def refresh_project_items(self, records):
         pass
 
+    def refresh_week_view(self, now):
+        pass
+
     def priority(self, pr, record):
         if pr["number"] in self.projects:
             return self.projects[pr["number"]]["priority"]
@@ -625,6 +628,7 @@ class ProjectGitHub(FakeGitHub):
         self.field_values = {}
         self.adapter = lifecycle.GitHub("isaac-sim/IsaacLab", None, "PVT_test")
         self.adapter.fields = {
+            "Created": {"id": "Created", "name": "Created", "dataType": "CREATED"},
             "PR author": {"id": "PR author", "name": "PR author", "dataType": "TEXT"},
             "Reviewers": {"id": "Reviewers", "name": "Reviewers", "dataType": "REVIEWERS"},
             "Deadline": {"id": "Deadline", "name": "Deadline", "dataType": "DATE"},
@@ -1620,6 +1624,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
         {"id": "TITLE", "name": "Title", "dataType": "TITLE"},
         {"id": "ASSIGNEES", "name": "Assignees", "dataType": "ASSIGNEES"},
         {"id": "REVIEWERS", "name": "Reviewers", "dataType": "REVIEWERS"},
+        {"id": "CREATED", "name": "Created", "dataType": "CREATED"},
     ]
     writes = []
     lose_response = True
@@ -1745,6 +1750,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
         "Status",
         "Deadline",
         "Overdue",
+        "Created",
     ]
     assert plan["priority_options"] == ["P0", "P1", "P2", "P3"]
     assert plan["view_url"] == "https://github.com/orgs/isaac-sim/projects/42/views/1"
@@ -1758,14 +1764,19 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
         "STATUS",
         "DATE",
         "OVERDUE",
+        "CREATED",
     ]
     overdue = next(field for field in fields if field["name"] == "Overdue")
     assert overdue["options"] == [{"id": "Overdue", "name": "Overdue", "color": "RED", "description": ""}]
     assert views[1]["filter"] == "is:open overdue:Overdue"
     assert views[0]["filter"] == "is:open"
     assert views[2]["name"] == "No drafts" and views[2]["filter"] == "is:open -is:draft"
+    assert views[3]["name"] == "This week" and views[3]["filter"].startswith("is:open created:>=")
+    assert views[4]["name"] == "Drafts" and views[4]["filter"] == "is:open is:draft"
     assert plan["overdue_view_url"].endswith("/views/2")
     assert plan["no_drafts_view_url"].endswith("/views/3")
+    assert plan["this_week_view_url"].endswith("/views/4")
+    assert plan["drafts_view_url"].endswith("/views/5")
     writes.clear()
     api.setup_project()
     assert not writes
@@ -1794,11 +1805,52 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
         {"id": "AUTHOR"},
         {"id": "REVIEWERS"},
         {"id": "OVERDUE"},
+        {"id": "CREATED"},
     ]
-    assert view["view_url"].endswith("/views/4")
+    assert view["view_url"].endswith("/views/6")
     writes.clear()
     api.setup_project()
     assert not writes
+
+
+@pytest.mark.parametrize(
+    "before,after,previous_monday,next_monday",
+    [
+        ("2026-12-07T07:59:59Z", "2026-12-07T08:00:00Z", "2026-11-30", "2026-12-07"),
+        ("2026-03-09T06:59:59Z", "2026-03-09T07:00:00Z", "2026-03-02", "2026-03-09"),
+    ],
+)
+def test_week_view_advances_at_local_monday_without_rewriting_other_views_or_every_poll(
+    monkeypatch, before, after, previous_monday, next_monday
+):
+    api = lifecycle.GitHub("isaac-sim/IsaacLab", None, "PVT_test")
+    views = [
+        {"id": "WEEK", "name": "This week", "filter": "is:open created:>=2000-01-01"},
+        {"id": "DRAFTS", "name": "Drafts", "filter": "is:open is:draft"},
+    ]
+    reads = []
+    writes = []
+
+    def graphql(query, **variables):
+        if query.lstrip().startswith("query"):
+            reads.append(variables)
+            return {"node": {"views": {"nodes": views, "pageInfo": {"hasNextPage": False}}}}
+        writes.append(variables)
+        next(view for view in views if view["id"] == variables["view"])["filter"] = variables["filter"]
+        return {}
+
+    monkeypatch.setattr(api, "graphql", graphql)
+    api.refresh_week_view(lifecycle.timestamp(before))
+    assert views[0]["filter"] == f"is:open created:>={previous_monday}"
+    assert views[1]["filter"] == "is:open is:draft"
+    api.refresh_week_view(lifecycle.timestamp(before) - dt.timedelta(hours=2))
+    assert len(reads) == len(writes) == 1
+    api.refresh_week_view(lifecycle.timestamp(after))
+    assert views[0]["filter"] == f"is:open created:>={next_monday}" and len(writes) == 2
+    restarted = lifecycle.GitHub("isaac-sim/IsaacLab", None, "PVT_test")
+    monkeypatch.setattr(restarted, "graphql", graphql)
+    restarted.refresh_week_view(lifecycle.timestamp(after))
+    assert len(writes) == 2
 
 
 def test_project_setup_plan_needs_no_credentials_and_does_not_start_queue(tmp_path):

@@ -8,6 +8,9 @@ The organization board is [Isaac Lab PR Queue](https://github.com/orgs/isaac-sim
 Saved views include [High priority](https://github.com/orgs/isaac-sim/projects/21/views/2)
 and [Overdue](https://github.com/orgs/isaac-sim/projects/21/views/3), plus
 [No drafts](https://github.com/orgs/isaac-sim/projects/21/views/4).
+Use [This week](https://github.com/orgs/isaac-sim/projects/21/views/5) for PRs opened
+in the current calendar week, and [Drafts](https://github.com/orgs/isaac-sim/projects/21/views/6)
+for open drafts only.
 The main queue shows open PRs; merged and closed PRs disappear automatically.
 
 ## Policy
@@ -70,7 +73,7 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
 
 ## The board
 
-Show **Title · PR author · Assignees · Reviewers · Priority · Status · Deadline · Overdue**.
+Show **Title · PR author · Assignees · Reviewers · Priority · Status · Deadline · Overdue · Created**.
 The linked PR supplies its title, URL, and assignee. The worker synchronizes the
 PR author text field from the PR author's GitHub login, independently of its shepherd.
 Group or filter by Assignees to review each shepherd's queue; sort by Deadline
@@ -84,6 +87,15 @@ The **PR queue** view uses `is:open`. The **No drafts** view uses
 `is:open -is:draft`; marking a PR ready for review brings it into that view
 automatically. Other saved views also exclude merged PRs. Completed rows remain
 in the Project's underlying history and private queue state.
+
+Saved views use **Created, descending**, so the newest PRs appear first. Created
+is GitHub's native PR opening date, independent of when it entered the Project.
+The **This week** view includes open PRs created since Monday, including drafts.
+Week boundaries use `America/Los_Angeles`; the service advances the saved date
+filter on the first tracking pass each Monday. **Drafts** uses `is:open is:draft`.
+Native view sorting persists independently of the service. To configure sorting
+on a newly provisioned view, select **View → Sort by → Created**, choose descending,
+and save the view. Setup and weekly refresh preserve saved sorting.
 
 ## Labels
 
@@ -391,6 +403,7 @@ For a manually created Project, the required fields are:
 
 | Field | Type/options |
 | --- | --- |
+| Created | GitHub's native Created field; the PR's opening date |
 | PR author | Text; synchronized from the PR author's GitHub login |
 | Reviewers | GitHub's native Reviewers field; maintained by GitHub |
 | Deadline | Date |
@@ -399,10 +412,11 @@ For a manually created Project, the required fields are:
 | Status | Single select: Unassigned, Draft, Requested change, CI failure, Pending reviews, CI running, Merge conflict, Checking, Merge blocked, Blocked, Ready to merge, Merged, Closed |
 
 Setup saves a **PR queue** table view showing Title, PR author, Assignees, Reviewers,
-Priority, Status, Deadline, and Overdue, filtered to `is:open`.
+Priority, Status, Deadline, Overdue, and Created, filtered to `is:open`.
 It reuses the first view on an empty board; on populated
 boards it creates or updates its named view. It also creates or updates the
-**Overdue** and **No drafts** views and adds PR author, Reviewers, and Overdue to other
+**Overdue**, **No drafts**, **This week**, and **Drafts** views and adds PR author,
+Reviewers, Overdue, and Created to other
 saved views. It preserves their layouts and filters while excluding merged PRs.
 The worker never edits milestones. A database is
 bound to its repository and first live Project; changing Project requires an
