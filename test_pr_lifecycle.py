@@ -1198,7 +1198,7 @@ def test_workflow_fetch_batches_repository_reads_and_rejects_stale_check_results
     monkeypatch.setattr(lifecycle.review, "_request_json", request)
     pulls = [pull(number, assignees=("Alice",)) for number in range(1, 53)]
     facts = api.workflow_facts(pulls)
-    assert [len(batch) for batch in batches] == [50, 2]
+    assert [len(batch) for batch in batches] == [20, 20, 12]
     assert set(facts) == set(range(3, 53))
     assert lifecycle.workflow_status(pulls[0], facts.get(1, {})) == "Checking"
     assert lifecycle.workflow_status(pulls[2], facts[3]) == "Ready to merge"

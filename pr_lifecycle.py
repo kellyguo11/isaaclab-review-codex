@@ -269,14 +269,15 @@ class GitHub:
         facts = {}
         numbers = {pr["node_id"]: pr["number"] for pr in pulls}
         ids = list(numbers)
-        for offset in range(0, len(ids), 50):
+        # Review and merge gates exceed GitHub's execution timeout with larger batches.
+        for offset in range(0, len(ids), 20):
             data = self.graphql(
                 """query($ids:[ID!]!) { nodes(ids:$ids) { ... on PullRequest {
                   id isDraft reviewDecision mergeStateStatus mergeable headRefOid
                   commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
                 } } }""",
                 use_project_token=False,
-                ids=ids[offset : offset + 50],
+                ids=ids[offset : offset + 20],
             )
             for node in data["nodes"]:
                 if not node:

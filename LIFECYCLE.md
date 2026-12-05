@@ -140,8 +140,9 @@ One Status field reports the actionable gate:
 
 Reviews, CI, and mergeability are refreshed every full tracking pass, normally
 once a minute, including when the PR's head and `updated_at` have not changed.
-Workflow facts and existing Project items are read in batches of 50; unchanged
-tracked items need no individual Project request or field write.
+Workflow facts are read in batches of 20 to stay below GitHub's query execution
+timeout; existing Project items use batches of 50. Unchanged tracked items need
+no individual Project request or field write.
 The worker uses GitHub's effective review decision and the current head's check
 rollup. For assigned PRs ready for review, conflicts take precedence over requested
 changes, then CI failures, missing reviews, pending checks, and remaining merge
