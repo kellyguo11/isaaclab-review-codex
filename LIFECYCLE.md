@@ -20,7 +20,10 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
   does not assign people or enroll active work. Deadlines still reflect opening
   plus seven days, including overdue backlog. It lets
   maintainers prioritize directly in the board before admitting work.
-- New, unassigned PRs use a **10-second assignment poll**. Assignment runs before
+- New, unassigned PRs that are ready for review use a **10-second assignment poll**.
+  Drafts are tracked but receive no automatic assignee or review requests and
+  consume no workload, recent fair-share weight, or triage budget. A new PR
+  becomes eligible on the first poll after it leaves draft. Assignment runs before
   backlog size scans, classification, or Project updates. It does not wait for
   inference or an available effort slot. Prefer someone within effort capacity;
   if everyone is full, choose the least-loaded eligible shepherd and report
@@ -35,7 +38,8 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
 - There is **no PR-count cap**. Backlog effort capacity is six points per
   shepherd by default, including open legacy assignments within the active
   priority cutoff. Deferred work retains its assignee but does not consume active
-  effort capacity. Human effort labels
+  effort capacity. Drafts are excluded even when they already have assignees or
+  an unfinished assignment reservation. Human effort labels
   override size estimates. Recent size-weighted allocation over 14 days breaks
   fairness ties before current workload and round robin.
 - At most three backlog assignment attempts occur per tracking pass, including
@@ -112,6 +116,21 @@ Each changed PR uses one label replacement, after refreshing its current labels
 to retain newly added controls. Replacements are spaced at least 1.2 seconds
 apart; unchanged PRs need no label request. Lost responses are reconciled before
 another write.
+
+## Drafts
+
+Draft PRs stay visible with Status **Draft**, their author, original opening-based
+Deadline, Priority, and automatic Overdue flag. They receive no new automatic
+assignee, reviewer requests, or advisory model work. Their estimated future size
+does not count toward a shepherd's active workload or recent fair-share total.
+Draft backlog does not consume daily admission or assignment slots.
+
+PRs opened after launch enter the fast assignment path as soon as they become
+ready for review. Older backlog retains its normal priority and daily intake
+limits after leaving draft. An existing assignee can remain when a ready PR
+returns to draft; its workload becomes zero immediately on the next poll.
+Manual ownership is preserved. Assignment intents still awaiting confirmation
+are cancelled when the PR is observed in draft, then reconsidered when ready.
 
 ## Reviewers
 
@@ -459,7 +478,7 @@ Install it with `systemctl --user edit isaaclab-pr-lifecycle.service`, then run
 drop-in while still piloting; remove it for general new-PR coverage.
 
 On the first live run, the worker persists the launch boundary before polling.
-Every subsequently opened PR, including drafts, is eligible for prompt ownership.
+Every subsequently opened PR is tracked; prompt ownership starts when it is ready for review.
 Each fast poll retries unassigned new PRs and uncertain assignment intents. The
 tracking pass enrolls PRs in the Project, maintains the compact purpose labels,
 sets dates, and advances the bounded backlog batch. If inference is enabled,

@@ -349,6 +349,97 @@ def test_new_prs_exclude_authors_and_assign_even_when_capacity_is_full(queue):
     assert [item["weight"] for item in queue[1].allocations()] == [5, 1, 5, 1, 1]
 
 
+def test_drafts_are_tracked_without_assignments_reviews_or_triage_and_assign_when_ready(queue, monkeypatch):
+    class DraftGitHub(ProjectGitHub):
+        def open_pulls(self):
+            prs = super().open_pulls()
+            for pr in prs:
+                if pr["draft"]:
+                    for key in ("additions", "deletions", "changed_files"):
+                        pr.pop(key)
+            return prs
+
+        def files(self, number):
+            assert not self.pulls[number]["draft"], "Draft tracking fetched files for active work"
+            return super().files(number)
+
+    monkeypatch.setattr(
+        lifecycle.review, "_request_json", lambda *args, **kwargs: pytest.fail("Draft entered model triage")
+    )
+    pr = pull(1)
+    pr["draft"] = True
+    api = DraftGitHub([pr])
+    first = run(api, queue, llm=True)
+    assert not first["errors"]
+    assert not api.assignments and not queue[1].allocations() and not api.review_requests
+    assert api.status == "Draft" and first["items"][0]["weight"] == 0
+    deadline = queue[1].pull(1)["deadline_at"]
+    api.pulls[1]["draft"] = False
+    ready = run(api, queue, full_reconciliation=False)
+    assert not ready["errors"] and api.assignments == [(1, "Alice")]
+    assert queue[1].pull(1)["deadline_at"] == deadline
+    assert not run(api, queue)["errors"]
+    assert not run(api, queue, full_reconciliation=False)["errors"]
+    assert api.assignments == [(1, "Alice")] and len(queue[1].allocations()) == 1
+
+
+def test_assigned_and_pending_drafts_do_not_consume_capacity_or_recent_fair_share(queue):
+    queue[0]["max_active_weight"] = 1
+    assigned = pull(90, old=True, lines=2000, assignees=("Alice",))
+    pending = pull(91, old=True, lines=2000)
+    assigned["draft"] = pending["draft"] = True
+    api = FakeGitHub([assigned, pending, pull(92, old=True, assignees=("Bob",)), pull(1)])
+    allocated = queue[1].reserve(90, "Alice", 5, NOW)
+    queue[1].finish(allocated, "assigned")
+    queue[1].reserve(91, "Alice", 5, NOW)
+    first = run(api, queue, full_reconciliation=False)
+    assert not first["errors"] and api.assignments == [(1, "Alice")]
+    assert not first["items"][0]["capacity_overflow"]
+    api.pulls[1]["draft"] = True
+    api.pulls[92]["state"] = "closed"
+    api.pulls[2] = pull(2)
+    queue[1].set_meta("cursor", "0")
+    assert not run(api, queue, full_reconciliation=False)["errors"]
+    assert api.assignments[-1] == (2, "Alice")
+
+
+def test_backlog_drafts_do_not_take_intake_slots_and_keep_pacing_when_ready(queue):
+    queue[0].update(auto_enroll_backlog=True, backlog_prs_per_day=1)
+    draft = pull(1, old=True, labels=("priority:P0", "lifecycle:enroll"))
+    draft["draft"] = True
+    api = FakeGitHub([draft, pull(2, old=True, labels=("priority:P1",))])
+    assert not run(api, queue)["errors"]
+    assert api.assignments == [(2, "Alice")]
+    assert not queue[1].pull(1).get("enrolled_at")
+    assert queue[1].meta("backlog-admissions:2026-11-30") == "1"
+    assert queue[1].meta("backlog-assignments:2026-11-30") == "1"
+    api.pulls[1]["draft"] = False
+    assert not run(api, queue)["errors"] and len(api.assignments) == 1
+    assert not run(api, queue, now=NOW + dt.timedelta(days=1))["errors"]
+    assert [number for number, _ in api.assignments] == [2, 1]
+
+
+@pytest.mark.parametrize("old,draft_read", [(False, 1), (False, 2), (True, 1)])
+def test_becoming_draft_before_assignment_cancels_pending_intent(queue, old, draft_read):
+    class BecomingDraft(FakeGitHub):
+        reads = 0
+
+        def pull(self, number):
+            self.reads += 1
+            if self.reads >= draft_read:
+                self.pulls[number]["draft"] = True
+            return super().pull(number)
+
+    queue[0]["auto_enroll_backlog"] = True
+    api = BecomingDraft([pull(1, old=old, labels=("priority:P0",))])
+    queue[1].reserve(1, "Alice", 1, NOW)
+    result = run(api, queue)
+    assert not result["errors"]
+    assert not api.assignments and not queue[1].allocations(pending=True)
+    assert not queue[1].allocations() and not api.review_requests
+    assert queue[1].meta("backlog-admissions:2026-11-30") is None
+
+
 def test_recent_fair_share_prevents_fast_chauffeur_receiving_everything(queue):
     for number, login in ((90, "Alice"), (91, "Bob")):
         reservation = queue[1].reserve(number, login, 5, NOW - dt.timedelta(days=1))
@@ -966,6 +1057,7 @@ def test_background_triage_does_not_delay_queue_management_or_overwrite_enrollme
     api = FakeGitHub(
         [pull(1, labels=("priority:P3",)), pull(2, labels=("priority:P1",)), pull(3, labels=("priority:P0",))]
     )
+    api.pulls[0] = {**pull(0, labels=("priority:P0",)), "draft": True}
     runtime = SimpleNamespace(
         **vars(RUNTIME), repository=queue[0]["repository"], client_id="app", private_key_path=tmp_path / "key"
     )

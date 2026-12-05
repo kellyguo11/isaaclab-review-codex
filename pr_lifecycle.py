@@ -91,10 +91,10 @@ def workflow_status(pr: dict, facts: dict) -> str:
     """Select the first actionable gate using GitHub's effective review and merge decisions."""
     if pr["state"] != "open":
         return "Merged" if pr.get("merged_at") else "Closed"
-    if not pr["assignees"]:
-        return "Unassigned"
     if pr["draft"] or facts.get("draft"):
         return "Draft"
+    if not pr["assignees"]:
+        return "Unassigned"
     if facts.get("head") != pr["head"]["sha"]:
         return "Checking"
     if facts.get("mergeable") == "CONFLICTING" or facts.get("merge_state") == "DIRTY":
@@ -662,7 +662,7 @@ class GitHub:
     def participants(self, pr: dict, record: dict, config: dict, workload: dict, *, save) -> dict:
         """Request the selected reviewers before releasing redundant assignees."""
         current = self.pull(pr["number"])
-        if current["state"] != "open":
+        if current["state"] != "open" or current["draft"]:
             return {}
         if current["head"]["sha"] != pr["head"]["sha"] or current["assignees"] != pr["assignees"]:
             raise RuntimeError("PR head or assignees changed; participant cleanup deferred.")
@@ -1406,7 +1406,8 @@ class TriageWorker:
         for item in items:
             record = store.pull(item["number"])
             if (
-                not item.get("priority_deferred")
+                not item.get("draft")
+                and not item.get("priority_deferred")
                 and not item.get("work_paused")
                 and active_priority(record.get("priority", "P2"), self.config)
                 and record.get("observed_updated_at")
@@ -1434,7 +1435,7 @@ class TriageWorker:
         with contextlib.closing(Store(self.state_path, self.runtime.repository)) as store:
             pr = api.pull(number)
             record = store.pull(number)
-            if pr["state"] != "open" or not active_priority(record.get("priority", "P2"), self.config):
+            if pr["state"] != "open" or pr["draft"] or not active_priority(record.get("priority", "P2"), self.config):
                 return {}
             return triage_update(api, store, self.config, self.runtime, pr, record, dt.datetime.now(UTC))
 
@@ -1451,13 +1452,15 @@ def choose_chauffeur(
     allow_overflow: bool = False,
 ) -> str | None:
     """Apply capacity first, recent fair share second, current work and round robin last."""
+    if pr["draft"]:
+        return None
     roster = config["chauffeurs"]
     active = dict.fromkeys(roster, 0)
     recent = dict.fromkeys(roster, 0)
     canonical = {login.lower(): login for login in roster}
     for item in pulls:
         priority = records.get(item["number"], {}).get("priority", seed_priority(item))
-        if item["state"] != "open" or not active_priority(priority, config):
+        if item["state"] != "open" or item["draft"] or not active_priority(priority, config):
             continue
         for assignee in item["assignees"]:
             login = canonical.get(assignee["login"].lower())
@@ -1466,6 +1469,8 @@ def choose_chauffeur(
     for item in history:
         login = canonical.get(item["login"].lower())
         reserved = next((pr for pr in pulls if pr["number"] == item["number"] and pr["state"] == "open"), None)
+        if reserved and reserved["draft"]:
+            continue
         if (
             login
             and item.get("status") == "pending"
@@ -1522,6 +1527,10 @@ def assign_new_pulls(
             or (pr["assignees"] and number not in pending)
         ):
             continue
+        if pr["draft"]:
+            if apply and number in pending:
+                store.finish(pending[number]["id"], "cancelled")
+            continue
         priority = records[number].get("priority") if records[number].get("priority_initialized") else seed_priority(pr)
         decision = {
             "number": number,
@@ -1535,21 +1544,29 @@ def assign_new_pulls(
         reservation = pending.get(number)
         try:
             pr.update(api.pull(number))
+            if pr["draft"]:
+                decision["draft"] = True
+                if apply and reservation:
+                    store.finish(reservation["id"], "cancelled")
+                continue
             if apply and not record.get("enrolled_at") and pr["state"] == "open":
                 record.update(enrolled_at=pr["created_at"], is_backlog=False)
                 deadline(pr, record)
                 store.enroll(number, record, now)
             if apply and pr["state"] == "open" and not pr["assignees"]:
                 pr.update(api.pull(number))
-            if reservation and (pr["assignees"] or pr["state"] != "open"):
-                assigned = reservation["login"].lower() in {item["login"].lower() for item in pr["assignees"]}
+            if reservation and (pr["assignees"] or pr["state"] != "open" or pr["draft"]):
+                assigned = not pr["draft"] and reservation["login"].lower() in {
+                    item["login"].lower() for item in pr["assignees"]
+                }
                 if apply:
                     store.finish(reservation["id"], "assigned" if assigned else "cancelled")
                     if assigned and reservation["login"] in config["chauffeurs"]:
                         cursor = (config["chauffeurs"].index(reservation["login"]) + 1) % len(config["chauffeurs"])
                         store.set_meta("cursor", str(cursor))
                 reservation = None
-            if pr["state"] != "open" or pr["assignees"]:
+            if pr["state"] != "open" or pr["assignees"] or pr["draft"]:
+                decision["draft"] = pr["draft"]
                 continue
             pr.pop("size_unknown", None)
             record["size"] = {key: pr[key] for key in ("additions", "deletions", "changed_files")}
@@ -1758,6 +1775,7 @@ def reconcile(
                 for pr in pulls
                 if timestamp(pr["created_at"]) < launch
                 and not records[pr["number"]].get("enrolled_at")
+                and not pr["draft"]
                 and (not only_prs or pr["number"] in only_prs)
                 and active_priority(records[pr["number"]].get("priority"), config)
                 and not work_paused
@@ -1787,7 +1805,8 @@ def reconcile(
     workflow_pulls = [
         pr
         for pr in pulls
-        if (not only_prs or pr["number"] in only_prs)
+        if not pr["draft"]
+        and (not only_prs or pr["number"] in only_prs)
         and (
             records[pr["number"]].get("enrolled_at")
             or timestamp(pr["created_at"]) >= launch
@@ -1806,6 +1825,8 @@ def reconcile(
     # Only current workload and this pass's admitted/report candidates need size requests.
     roster = {login.lower() for login in config["chauffeurs"]}
     for index, pr in enumerate(pulls):
+        if pr["draft"]:
+            continue
         record = records[pr["number"]]
         relevant = (
             pr["number"] in backlog_candidates
@@ -1841,6 +1862,13 @@ def reconcile(
             continue
         try:
             current = api.pull(pending["number"])
+            if current["draft"]:
+                for pr in pulls:
+                    if pr["number"] == current["number"]:
+                        pr.update(current)
+                if apply:
+                    store.finish(pending["id"], "cancelled")
+                continue
             assigned = pending["login"].lower() in {item["login"].lower() for item in current["assignees"]}
             if not assigned and current["state"] == "open" and not current["assignees"] and apply:
                 if pending["login"] not in config["chauffeurs"] or (
@@ -1930,14 +1958,20 @@ def reconcile(
 
     for pr in sorted(pulls, key=queue_order):
         number = pr["number"]
-        if (only_prs and number not in only_prs) or pr.get("size_unknown") or pr["state"] != "open":
+        if (
+            (only_prs and number not in only_prs)
+            or (pr.get("size_unknown") and not pr["draft"])
+            or pr["state"] != "open"
+        ):
             continue
         record = records[number]
         labels = {item["name"] for item in pr["labels"]}
         new = timestamp(pr["created_at"]) >= launch
         was_enrolled = bool(record.get("enrolled_at"))
         selected_backlog = number in backlog_candidates
-        admitted = was_enrolled or new or (selected_backlog and backlog_admissions < backlog_limit_today)
+        admitted = (
+            was_enrolled or new or (not pr["draft"] and selected_backlog and backlog_admissions < backlog_limit_today)
+        )
         backlog = not admitted and number in report_numbers
         if not admitted and not backlog:
             continue
@@ -1950,7 +1984,7 @@ def reconcile(
             if apply:
                 store.enroll(number, record, now)
         record["closed"] = False
-        result = {"number": number, "enrolled": admitted, "chauffeur": None}
+        result = {"number": number, "enrolled": admitted, "chauffeur": None, "draft": pr["draft"]}
         result.update(new_decisions.get(number, {}))
         result.update(
             priority=record.get("priority"),
@@ -1959,7 +1993,14 @@ def reconcile(
         )
         try:
             changed = record.get("triaged_updated") != pr["updated_at"] or record.get("triage_policy") != policy
-            if use_llm and not work_paused and not result["priority_deferred"] and changed and remaining > 0:
+            if (
+                use_llm
+                and not pr["draft"]
+                and not work_paused
+                and not result["priority_deferred"]
+                and changed
+                and remaining > 0
+            ):
                 remaining -= 1
                 try:
                     if int(store.meta(f"model-calls:{now.date()}") or 0) >= config["max_model_calls_per_day"]:
@@ -1980,14 +2021,14 @@ def reconcile(
                 summary["warnings"].append(
                     f"#{number}: conflicting confirmed priority labels require a maintainer decision"
                 )
-            if record.get("files_head") != pr["head"]["sha"]:
+            if not pr["draft"] and record.get("files_head") != pr["head"]["sha"]:
                 record["paths"] = [item["filename"] for item in api.files(number)]
                 record["files_head"] = pr["head"]["sha"]
             proposal = current_proposal(pr, record)
             result["proposal"] = proposal
             result["triage_model"] = record.get("triage_model") if proposal else None
             result["triage_fallbacks"] = len(record.get("triage_failures", [])) if proposal else 0
-            result["weight"] = effort(pr, config, proposal)
+            result["weight"] = 0 if pr["draft"] else effort(pr, config, proposal)
             if not admitted:
                 # Backlog reports are local proposals only, even when the live worker uses --apply.
                 store.save(number, record)
@@ -1998,7 +2039,8 @@ def reconcile(
             pending_numbers = {item["number"] for item in store.allocations(pending=True)}
             legacy = timestamp(pr["created_at"]) < launch
             can_assign = (
-                not result["priority_deferred"]
+                not pr["draft"]
+                and not result["priority_deferred"]
                 and not work_paused
                 and assignments_left > 0
                 and (not legacy or backlog_assignments < backlog_limit_today)
@@ -2020,6 +2062,7 @@ def reconcile(
                         fresh = api.pull(number)
                         if (
                             fresh["state"] != "open"
+                            or fresh["draft"]
                             or fresh["head"]["sha"] != pr["head"]["sha"]
                             or fresh["updated_at"] != pr["updated_at"]
                             or fresh["title"] != pr["title"]
@@ -2081,7 +2124,8 @@ def reconcile(
                     api.project(pr, record, config)
                     result["status"] = record.get("status", result["status"])
                 if (
-                    not result["priority_deferred"]
+                    not pr["draft"]
+                    and not result["priority_deferred"]
                     and not work_paused
                     and proposal
                     and record.get("brief")
@@ -2133,6 +2177,8 @@ def reconcile(
     )
     workload = {}
     for pr in pulls:
+        if pr["draft"]:
+            continue
         for reviewer in pr.get("requested_reviewers", []):
             login = reviewer["login"].lower()
             workload[login] = workload.get(login, 0) + 1
@@ -2145,6 +2191,7 @@ def reconcile(
         human_ready = record.get("participants_key") == participant_key(pr, config, record) and requested <= selected
         if (
             not apply
+            or pr["draft"]
             or len(participant_updates) >= 2
             or (record.get("participants_retry_at") and timestamp(record["participants_retry_at"]) > now)
             or not (pr["assignees"] or requested)
