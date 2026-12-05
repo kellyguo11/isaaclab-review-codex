@@ -44,21 +44,22 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
   backlog PRs. Set `auto_enroll_backlog` to `false` for selection by label only;
   set `backlog_prs_per_day` to `0` to pause all further backlog intake and
   automatic backlog assignment attempts. Existing enrolled items remain tracked.
-- There is **no PR-count cap**. Assignment balances the number of open,
-  non-draft PRs per shepherd first, across **all priorities**, including legacy
-  assignments. Current estimated effort, recent allocation history over 14 days,
-  and round robin break count ties. Closed PRs contribute only to the history
-  tie-breaker. Drafts contribute no count, effort, or recent fair-share weight;
-  unconfirmed reservations count once until resolved.
+- There is **no PR-count cap**. December-and-later assignments balance the
+  number of open, non-draft PRs in that intake cohort first, across all priorities.
+  Pre-December assignments stay with their owners and do not skew this round's
+  counts. Older backlog assignments balance the whole open assigned queue.
+  Current cohort effort, recent allocation history over 14 days, and round robin
+  break count ties. Drafts contribute no count, effort, or recent fair-share
+  weight; unconfirmed reservations count once until resolved.
 - The separate active-work budget for admitting older backlog remains six effort
   points per shepherd by default for P0/P1 work. Lower-priority PRs still count
   toward ownership balancing. New December-and-later PRs receive owners even
   when the active-work budget is full. Human effort labels override size estimates.
-- A fresh balancing round archives previous allocation rows for audit and seeds
-  a baseline from the current open assignments. It preserves enrollment,
-  deadlines, launch coverage, and daily backlog budgets. Rebalancing moves only
-  the handoffs needed for balanced counts. Existing owners outside the bot's
-  roster remain with their specialist PRs; unassigned backlog keeps paced intake.
+- A fresh December balancing round archives previous cohort allocation rows
+  for audit and seeds a baseline from the current open December assignments.
+  It preserves enrollment, deadlines, launch coverage, and daily backlog budgets.
+  All December shepherds can change to balance this cohort; pre-December owners
+  remain untouched. Unassigned older backlog keeps paced intake.
 
 - At most three backlog assignment attempts occur per tracking pass, including
   backlog recovery retries. New PRs bypass that throttle and the daily backlog

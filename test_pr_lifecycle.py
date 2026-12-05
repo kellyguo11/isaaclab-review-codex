@@ -458,15 +458,15 @@ def test_becoming_draft_before_assignment_cancels_pending_intent(queue, old, dra
     assert queue[1].meta("backlog-admissions:2026-11-30") is None
 
 
-def test_all_open_assignments_count_before_effort_or_closed_history_regardless_of_priority(queue):
+def test_current_round_counts_come_before_effort_and_exclude_earlier_rounds_and_closed_prs(queue):
     queue[0]["max_work_priority"] = "P1"
     for number in (90, 91, 92):
         reservation = queue[1].reserve(number, "Bob", 5, NOW - dt.timedelta(days=1))
         queue[1].finish(reservation, "assigned")
     api = FakeGitHub(
         [
-            *(pull(number, old=True, assignees=("Alice",)) for number in (80, 81, 82)),
-            pull(83, old=True, lines=2000, assignees=("Bob",)),
+            *(pull(number, assignees=("Alice",)) for number in (80, 81, 82)),
+            pull(83, lines=2000, assignees=("Bob",)),
             pull(1),
         ]
     )
@@ -474,6 +474,8 @@ def test_all_open_assignments_count_before_effort_or_closed_history_regardless_o
     assert not result["errors"]
     assert api.assignments == [(1, "Bob")]
     api.pulls[1]["state"] = "closed"
+    for number in (70, 71, 72):
+        api.pulls[number] = pull(number, old=True, assignees=("Bob",))
     api.pulls[2] = pull(2)
     assert not run(api, queue, full_reconciliation=False)["errors"]
     assert api.assignments[-1] == (2, "Bob")
