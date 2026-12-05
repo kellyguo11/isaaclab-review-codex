@@ -75,7 +75,7 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
 
 ## The board
 
-Show **Title · PR author · Assignees · Dedicated reviewers · Priority · Status · Deadline · Overdue · Created**.
+Show **Title · Created · PR author · Assignees · Dedicated reviewers · Priority · Status · Deadline · Overdue**.
 The linked PR supplies its title, URL, and assignee. The worker synchronizes the
 PR author text field from the PR author's GitHub login, independently of its shepherd.
 Group or filter by Assignees to review each shepherd's queue; sort by Deadline
@@ -92,6 +92,8 @@ in the Project's underlying history and private queue state.
 
 Saved views use **Created, descending**, so the newest PRs appear first. Created
 is GitHub's native PR opening date, independent of when it entered the Project.
+It appears immediately after Title in every view, including Drafts, so older drafts
+are easy to spot. The Overdue flag marks opening-based deadlines missed after seven days.
 The **This week** view includes open PRs created since Monday, including drafts.
 Week boundaries use `America/Los_Angeles`; the service advances the saved date
 filter on the first tracking pass each Monday. **Drafts** uses `is:open is:draft`.
@@ -421,8 +423,8 @@ For a manually created Project, the required fields are:
 | Overdue | Single select: Overdue (red); blank when on time or resolved |
 | Status | Single select: Unassigned, Draft, Requested change, CI failure, Pending reviews, CI running, Merge conflict, Checking, Merge blocked, Blocked, Ready to merge, Merged, Closed |
 
-Setup saves a **PR queue** table view showing Title, PR author, Assignees, Dedicated reviewers,
-Priority, Status, Deadline, Overdue, and Created, filtered to `is:open`.
+Setup saves a **PR queue** table view showing Title, Created, PR author, Assignees,
+Dedicated reviewers, Priority, Status, Deadline, and Overdue, filtered to `is:open`.
 It reuses the first view on an empty board; on populated
 boards it creates or updates its named view. It also creates or updates the
 **Overdue**, **No drafts**, **This week**, and **Drafts** views and adds PR author,

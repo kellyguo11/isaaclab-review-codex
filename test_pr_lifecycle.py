@@ -1764,6 +1764,7 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     assert linked == [{"id": "REPO"}]
     assert plan["columns"] == [
         "Title",
+        "Created",
         "PR author",
         "Assignees",
         "Dedicated reviewers",
@@ -1771,13 +1772,13 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
         "Status",
         "Deadline",
         "Overdue",
-        "Created",
     ]
     assert plan["priority_options"] == ["P0", "P1", "P2", "P3"]
     assert plan["view_url"] == "https://github.com/orgs/isaac-sim/projects/42/views/1"
     assert plan["required_actions"] == ["Turn off Project workflow: Item closed"]
     assert [field["id"] for field in views[0]["configuration"]["visibleFields"]["nodes"]] == [
         "TITLE",
+        "CREATED",
         "AUTHOR",
         "ASSIGNEES",
         "PAIR",
@@ -1785,7 +1786,6 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
         "STATUS",
         "DATE",
         "OVERDUE",
-        "CREATED",
     ]
     overdue = next(field for field in fields if field["name"] == "Overdue")
     assert overdue["options"] == [{"id": "Overdue", "name": "Overdue", "color": "RED", "description": ""}]
@@ -1823,10 +1823,10 @@ def test_project_setup_resumes_partial_creation_and_preserves_populated_status_o
     assert views[0]["name"] == "Human view" and views[0]["filter"] == "priority:P0 -is:merged"
     assert views[0]["configuration"]["visibleFields"]["nodes"] == [
         {"id": "TITLE"},
+        {"id": "CREATED"},
         {"id": "AUTHOR"},
         {"id": "PAIR"},
         {"id": "OVERDUE"},
-        {"id": "CREATED"},
     ]
     assert view["view_url"].endswith("/views/6")
     writes.clear()

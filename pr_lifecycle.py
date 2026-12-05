@@ -278,6 +278,7 @@ def project_plan(repository: str) -> dict:
         "repository": repository,
         "columns": [
             "Title",
+            "Created",
             "PR author",
             "Assignees",
             "Dedicated reviewers",
@@ -285,7 +286,6 @@ def project_plan(repository: str) -> dict:
             "Status",
             "Deadline",
             "Overdue",
-            "Created",
         ],
         "priority_options": list(PRIORITIES),
         "status_options": list(STATUSES),
@@ -1005,8 +1005,9 @@ class GitHub:
                 columns.insert(position, self.fields["Dedicated reviewers"]["id"])
             if self.fields["Overdue"]["id"] not in columns:
                 columns.append(self.fields["Overdue"]["id"])
-            if self.fields["Created"]["id"] not in columns:
-                columns.append(self.fields["Created"]["id"])
+            columns = [field for field in columns if field != self.fields["Created"]["id"]]
+            position = columns.index(self.fields["Title"]["id"]) + 1 if self.fields["Title"]["id"] in columns else 0
+            columns.insert(position, self.fields["Created"]["id"])
             filter_ = filters.get(candidate["name"], candidate.get("filter") or "")
             if "is:open" not in filter_.split() and "-is:merged" not in filter_.split():
                 filter_ = f"{filter_} -is:merged".strip()
