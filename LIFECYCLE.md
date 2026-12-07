@@ -248,18 +248,18 @@ Keep the main queue available for ownership, lower-priority work, and deadlines.
 
 ## Status
 
-One Status field reports the actionable gate:
+One Status field reports the last confirmed stage, with reviews ahead of CI and
+merge gates:
 
 | Status | Meaning / shepherd action |
 | --- | --- |
 | Merged / Closed | GitHub records the final disposition. |
 | Unassigned | No owner yet; assignment will retry. |
 | Draft | The author needs to make the PR ready. |
-| Checking | Current-head facts are missing, stale, or GitHub is recalculating mergeability. |
-| Merge conflict | Arrange conflict resolution with the author. |
 | Requested change | A qualifying review requests changes; follow up with the author. |
-| CI failure | Checks report failure or error; arrange a fix or rerun. |
 | Pending reviews | Obtain the required reviews and approvals. |
+| Merge conflict | Approvals are satisfied; arrange conflict resolution with the author. |
+| CI failure | Approvals are satisfied; checks report failure or error. Arrange a fix or rerun. |
 | CI running | Approvals are satisfied; checks are still pending. |
 | Ready to merge | GitHub reports approved reviews and a clean merge gate. |
 | Merge blocked | Approvals and checks are done; another GitHub merge gate remains. |
@@ -274,10 +274,19 @@ Workflow facts are read in batches of 20 to stay below GitHub's query execution
 timeout; existing Project items use batches of 50. Unchanged tracked items need
 no individual Project request or field write.
 The worker uses GitHub's effective review decision and the current head's check
-rollup. For assigned PRs ready for review, conflicts take precedence over requested
-changes, then CI failures, missing reviews, pending checks, and remaining merge
-gates. Missing current-head data yields Checking. Remaining details stay on the
-linked PR. Unknown/stale head data never promotes a PR to Ready to merge.
+rollup. Requested changes and missing approvals take precedence over CI and merge
+gates. While reviews are outstanding, CI runs and failures do not change Status.
+After approval, conflicts, failed checks, pending checks, and remaining merge
+gates determine the stage; a clean gate produces Ready to merge.
+
+Temporary API failures, missing responses, and mergeability recalculation retain
+the last confirmed stage for the same head instead of publishing Checking and
+then reverting it. API failures still appear in the worker's report and health
+checks. A new commit invalidates the saved stage: without fresh current-head
+facts, an assigned PR starts at Pending reviews. Unknown or stale facts never
+promote a PR to Ready to merge. Checking remains a legacy Project option and is
+no longer published. Only stage changes write Status; other details stay on the
+linked PR.
 
 For an external dependency, set Status to **Blocked**. A manual hold survives
 polls and restarts; change Status to another option to release it. Automatic

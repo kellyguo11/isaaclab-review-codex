@@ -88,8 +88,20 @@ def active_priority(value: str | None, config: dict) -> bool:
     return priority_rank(value) <= PRIORITIES.index(config["max_work_priority"])
 
 
-def workflow_status(pr: dict, facts: dict) -> str:
-    """Select the first actionable gate using GitHub's effective review and merge decisions."""
+def workflow_status(pr: dict, record: dict) -> str:
+    """Report reviews before merge gates, retaining the last known stage during API recalculation."""
+    facts = record.get("workflow", {})
+    previous = record.get("status") if record.get("status_head") == pr["head"]["sha"] else None
+    if previous not in {
+        "Requested change",
+        "Pending reviews",
+        "CI failure",
+        "CI running",
+        "Merge conflict",
+        "Merge blocked",
+        "Ready to merge",
+    }:
+        previous = None
     if pr["state"] != "open":
         return "Merged" if pr.get("merged_at") else "Closed"
     if pr["draft"] or facts.get("draft"):
@@ -97,19 +109,19 @@ def workflow_status(pr: dict, facts: dict) -> str:
     if not pr["assignees"]:
         return "Unassigned"
     if facts.get("head") != pr["head"]["sha"]:
-        return "Checking"
-    if facts.get("mergeable") == "CONFLICTING" or facts.get("merge_state") == "DIRTY":
-        return "Merge conflict"
+        return previous or "Pending reviews"
     if facts.get("review_decision") == "CHANGES_REQUESTED":
         return "Requested change"
-    if facts.get("checks") in {"FAILURE", "ERROR"}:
-        return "CI failure"
     if facts.get("review_decision") != "APPROVED":
         return "Pending reviews"
+    if facts.get("mergeable") == "CONFLICTING" or facts.get("merge_state") == "DIRTY":
+        return "Merge conflict"
+    if facts.get("checks") in {"FAILURE", "ERROR"}:
+        return "CI failure"
     if facts.get("checks") in {"PENDING", "EXPECTED"}:
         return "CI running"
-    if facts.get("mergeable") == "UNKNOWN" or facts.get("merge_state") in {None, "UNKNOWN"}:
-        return "Checking"
+    if facts.get("mergeable") != "MERGEABLE" or facts.get("merge_state") in {None, "UNKNOWN"}:
+        return previous or "Merge blocked"
     if facts["merge_state"] == "CLEAN":
         return "Ready to merge"
     return "Merge blocked"
@@ -1112,6 +1124,7 @@ class GitHub:
         if item is None:
             record.pop("item_id", None)
             raise RuntimeError("Project item was removed; it will be re-added next poll.")
+        self.project_items[item_id] = item
         if item["isArchived"] and pr["state"] == "open":
             self.graphql(
                 """mutation($project:ID!,$item:ID!) {
@@ -1121,6 +1134,7 @@ class GitHub:
                 project=self.project_id,
                 item=item_id,
             )
+            item["isArchived"] = False
         current = {value["field"]["id"]: value for value in item["fieldValues"]["nodes"] if "field" in value}
         values = {
             "PR author": {"text": pr["user"]["login"]},
@@ -1163,7 +1177,7 @@ class GitHub:
         options = {option["name"]: option["id"] for option in status["options"]}
         # Automatic gates use Merge blocked, keeping manual holds unambiguous after any crash.
         record["manual_blocked"] = old_status == options["Blocked"] and pr["state"] == "open"
-        desired = workflow_status(pr, record.get("workflow", {}))
+        desired = workflow_status(pr, record)
         if record["manual_blocked"]:
             desired = "Blocked"
         values["Status"] = {"singleSelectOptionId": options[desired]}
@@ -1181,6 +1195,8 @@ class GitHub:
                         item=item_id,
                         field=field,
                     )
+                    current.pop(field, None)
+                    item["fieldValues"]["nodes"] = list(current.values())
                 continue
             if (
                 existing.get("date") == value.get("date")
@@ -1198,7 +1214,13 @@ class GitHub:
                 field=field,
                 value=value,
             )
+            # Participant reconciliation can revisit this item in the same tracking pass.
+            current[field] = {"field": {"id": field}, **value}
+            if "singleSelectOptionId" in value:
+                current[field]["optionId"] = current[field].pop("singleSelectOptionId")
+            item["fieldValues"]["nodes"] = list(current.values())
         record["status"] = desired
+        record["status_head"] = pr["head"]["sha"]
         record["priority_initialized"] = True
 
 
@@ -2142,7 +2164,7 @@ def reconcile(
             record["overdue"] = overdue
             result["deadline"] = record["deadline_at"]
             result["assignees"] = [item["login"] for item in pr["assignees"]]
-            result["status"] = workflow_status(pr, record.get("workflow", {}))
+            result["status"] = workflow_status(pr, record)
             if len(pr["assignees"]) > 1:
                 summary["warnings"].append(f"#{number} has multiple manual assignees; choose one accountable shepherd")
             desired_labels = compact_labels(pr, record, config, proposal)

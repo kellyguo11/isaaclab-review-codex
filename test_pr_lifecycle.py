@@ -782,7 +782,7 @@ def test_overdue_flag_preserves_stage_and_deadline_and_clears_on_resolution(queu
     api.pulls[1]["assignees"] = [{"login": "Bob"}]
     api.pulls[1]["workflow"] = {"checks": "FAILURE"}
     assert not run(api, queue, now=due + dt.timedelta(hours=1))["errors"]
-    assert api.status == "CI failure" and api.field_values["Overdue"]["optionId"] == "OVERDUE"
+    assert api.status == "Pending reviews" and api.field_values["Overdue"]["optionId"] == "OVERDUE"
     assert queue[1].pull(1)["deadline_at"] == deadline
     api.pulls[1].update(state="closed", merged_at=None)
     assert not run(api, queue, now=due + dt.timedelta(hours=2))["errors"]
@@ -798,44 +798,82 @@ def test_overdue_flag_preserves_stage_and_deadline_and_clears_on_resolution(queu
     assert "overdue" not in label_names(api, 1)
 
 
-def test_project_status_follows_reviews_and_ci_without_a_push_and_preserves_manual_block(queue):
+def test_project_status_follows_reviews_and_ci_without_a_push_and_preserves_manual_block(queue, monkeypatch):
     api = ProjectGitHub([pull(1, assignees=("Alice",))])
     api.field_values["PR author"] = {"field": {"id": "PR author"}, "text": "incorrect-author"}
     state = queue[1]
+    workflow_facts = api.workflow_facts
+    graphql = api.adapter.graphql
+    status_writes = []
+
+    def read_workflow(pulls):
+        if api.pulls[1].get("workflow") is None:
+            raise RuntimeError("Temporary GitHub outage")
+        return workflow_facts(pulls)
+
+    def track_writes(query, **variables):
+        if variables.get("field") == "Status":
+            status_writes.append(variables["value"]["singleSelectOptionId"])
+        return graphql(query, **variables)
+
+    monkeypatch.setattr(api, "workflow_facts", read_workflow)
+    monkeypatch.setattr(api.adapter, "graphql", track_writes)
     stages = [
         ({}, "Pending reviews"),
+        (None, "Pending reviews"),
+        ({"checks": "FAILURE"}, "Pending reviews"),
+        ({"checks": "PENDING", "merge_state": "UNKNOWN", "mergeable": "UNKNOWN"}, "Pending reviews"),
         ({"review_decision": "CHANGES_REQUESTED", "checks": "FAILURE"}, "Requested change"),
+        (None, "Requested change"),
         ({"review_decision": "APPROVED", "checks": "FAILURE"}, "CI failure"),
         ({"review_decision": "APPROVED", "checks": "PENDING"}, "CI running"),
         ({"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "CLEAN"}, "Ready to merge"),
+        (None, "Ready to merge"),
+        (
+            {"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "UNKNOWN", "mergeable": "UNKNOWN"},
+            "Ready to merge",
+        ),
         ({"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "BEHIND"}, "Merge blocked"),
         ({"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "CLEAN"}, "Ready to merge"),
-        ({"mergeable": "CONFLICTING", "merge_state": "DIRTY"}, "Merge conflict"),
-        ({"head": "stale-head", "review_decision": "APPROVED", "checks": "SUCCESS"}, "Checking"),
+        ({"mergeable": "CONFLICTING", "merge_state": "DIRTY"}, "Pending reviews"),
+        ({"review_decision": "APPROVED", "mergeable": "CONFLICTING", "merge_state": "DIRTY"}, "Merge conflict"),
+        ({"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "CLEAN"}, "Ready to merge"),
     ]
+    previous = api.status
     for offset, (facts, expected) in enumerate(stages):
         api.pulls[1]["workflow"] = facts
+        writes_before = len(status_writes)
         result = run(api, queue, now=NOW + dt.timedelta(minutes=offset))
-        assert not result["errors"]
+        assert bool(result["errors"]) == (facts is None)
         assert api.status == expected
         assert result["items"][0]["status"] == expected
+        assert status_writes[writes_before:] == ([expected] if expected != previous else [])
         assert api.field_values["PR author"]["text"] == "contributor"
+        previous = expected
+    # A new commit invalidates old readiness, even if GitHub returns stale green facts.
+    api.pulls[1]["head"]["sha"] = "new-head"
+    api.pulls[1]["workflow"] = {"head": "head-1", "review_decision": "APPROVED", "checks": "SUCCESS"}
+    assert not run(api, queue, now=NOW + dt.timedelta(minutes=20))["errors"]
+    assert api.status == "Pending reviews"
+    api.pulls[1]["workflow"] = None
+    assert run(api, queue, now=NOW + dt.timedelta(minutes=21))["errors"]
+    assert api.status == "Pending reviews"
     api.status = "Blocked"  # A shepherd records an external dependency.
-    api.pulls[1]["workflow"] = stages[4][0]
-    run(api, queue, now=NOW + dt.timedelta(minutes=10))
+    api.pulls[1]["workflow"] = {"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "CLEAN"}
+    run(api, queue, now=NOW + dt.timedelta(minutes=22))
     assert api.status == "Blocked"
     # A restart preserves a manual hold even when GitHub reports readiness.
-    run(api, queue, now=NOW + dt.timedelta(minutes=11))
+    run(api, queue, now=NOW + dt.timedelta(minutes=23))
     assert state.pull(1)["manual_blocked"]
     assert api.status == "Blocked"
     api.status = "Pending reviews"  # The shepherd releases the hold.
-    run(api, queue, now=NOW + dt.timedelta(minutes=12))
+    run(api, queue, now=NOW + dt.timedelta(minutes=24))
     assert api.status == "Ready to merge"
     api.pulls[1].update(state="closed", merged_at=NOW.isoformat())
-    run(api, queue, now=NOW + dt.timedelta(minutes=13))
+    run(api, queue, now=NOW + dt.timedelta(minutes=25))
     assert api.status == "Merged"
     api.pulls[1].update(state="open", merged_at=None, draft=True)
-    run(api, queue, now=NOW + dt.timedelta(minutes=14))
+    run(api, queue, now=NOW + dt.timedelta(minutes=26))
     assert api.status == "Draft"
 
 
@@ -1584,11 +1622,11 @@ def test_workflow_fetch_batches_repository_reads_and_rejects_stale_check_results
     facts = api.workflow_facts(pulls)
     assert [len(batch) for batch in batches] == [20, 20, 12]
     assert set(facts) == set(range(3, 53))
-    assert lifecycle.workflow_status(pulls[0], facts.get(1, {})) == "Checking"
-    assert lifecycle.workflow_status(pulls[2], facts[3]) == "Ready to merge"
+    assert lifecycle.workflow_status(pulls[0], {"workflow": facts.get(1, {})}) == "Pending reviews"
+    assert lifecycle.workflow_status(pulls[2], {"workflow": facts[3]}) == "Ready to merge"
 
 
-def test_workflow_read_failure_still_assigns_new_pr_and_reports_checking(queue):
+def test_workflow_read_failure_still_assigns_new_pr_and_reports_health_error(queue):
     class UnavailableWorkflow(ProjectGitHub):
         def workflow_facts(self, pulls):
             raise RuntimeError("Review API unavailable")
@@ -1596,7 +1634,7 @@ def test_workflow_read_failure_still_assigns_new_pr_and_reports_checking(queue):
     api = UnavailableWorkflow([pull(1)])
     result = run(api, queue)
     assert api.assignments and api.assignments[0][0] == 1
-    assert api.status == "Checking"
+    assert api.status == "Pending reviews"
     assert any("Review/CI status unavailable" in error for error in result["errors"])
 
 
