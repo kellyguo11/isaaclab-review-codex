@@ -798,10 +798,14 @@ def test_overdue_flag_preserves_stage_and_deadline_and_clears_on_resolution(queu
     assert "overdue" not in label_names(api, 1)
 
 
-def test_project_status_follows_reviews_and_ci_without_a_push_and_preserves_manual_block(queue, monkeypatch):
-    api = ProjectGitHub([pull(1, assignees=("Alice",))])
+def test_project_status_ignores_ci_reruns_and_preserves_reviews_readiness_and_manual_block(queue, monkeypatch):
+    api = ProjectGitHub([pull(1, assignees=("Alice",))], status="CI failure")
     api.field_values["PR author"] = {"field": {"id": "PR author"}, "text": "incorrect-author"}
     state = queue[1]
+    state.save(
+        1,
+        {"item_id": "ITEM_1", "enrolled_at": NOW.isoformat(), "status": "CI failure", "status_head": "head-1"},
+    )
     workflow_facts = api.workflow_facts
     graphql = api.adapter.graphql
     status_writes = []
@@ -819,14 +823,18 @@ def test_project_status_follows_reviews_and_ci_without_a_push_and_preserves_manu
     monkeypatch.setattr(api, "workflow_facts", read_workflow)
     monkeypatch.setattr(api.adapter, "graphql", track_writes)
     stages = [
+        (None, "Merge blocked"),  # Retire a saved CI stage even during an API outage.
         ({}, "Pending reviews"),
         (None, "Pending reviews"),
         ({"checks": "FAILURE"}, "Pending reviews"),
         ({"checks": "PENDING", "merge_state": "UNKNOWN", "mergeable": "UNKNOWN"}, "Pending reviews"),
         ({"review_decision": "CHANGES_REQUESTED", "checks": "FAILURE"}, "Requested change"),
         (None, "Requested change"),
-        ({"review_decision": "APPROVED", "checks": "FAILURE"}, "CI failure"),
-        ({"review_decision": "APPROVED", "checks": "PENDING"}, "CI running"),
+        ({"review_decision": "APPROVED", "checks": "FAILURE"}, "Merge blocked"),
+        ({"review_decision": "APPROVED", "checks": "PENDING"}, "Merge blocked"),
+        ({"review_decision": "APPROVED", "checks": "FAILURE", "merge_state": "CLEAN"}, "Merge blocked"),
+        (None, "Merge blocked"),
+        ({"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "BLOCKED"}, "Merge blocked"),
         ({"review_decision": "APPROVED", "checks": "SUCCESS", "merge_state": "CLEAN"}, "Ready to merge"),
         (None, "Ready to merge"),
         (

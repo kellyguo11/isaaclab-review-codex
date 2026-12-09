@@ -89,14 +89,14 @@ def active_priority(value: str | None, config: dict) -> bool:
 
 
 def workflow_status(pr: dict, record: dict) -> str:
-    """Report reviews before merge gates, retaining the last known stage during API recalculation."""
+    """Report review and merge stages without publishing individual CI run transitions."""
     facts = record.get("workflow", {})
     previous = record.get("status") if record.get("status_head") == pr["head"]["sha"] else None
+    if previous in {"CI failure", "CI running"}:
+        previous = "Merge blocked"
     if previous not in {
         "Requested change",
         "Pending reviews",
-        "CI failure",
-        "CI running",
         "Merge conflict",
         "Merge blocked",
         "Ready to merge",
@@ -116,10 +116,8 @@ def workflow_status(pr: dict, record: dict) -> str:
         return "Pending reviews"
     if facts.get("mergeable") == "CONFLICTING" or facts.get("merge_state") == "DIRTY":
         return "Merge conflict"
-    if facts.get("checks") in {"FAILURE", "ERROR"}:
-        return "CI failure"
-    if facts.get("checks") in {"PENDING", "EXPECTED"}:
-        return "CI running"
+    if facts.get("checks") in {"FAILURE", "ERROR", "PENDING", "EXPECTED"}:
+        return "Merge blocked"
     if facts.get("mergeable") != "MERGEABLE" or facts.get("merge_state") in {None, "UNKNOWN"}:
         return previous or "Merge blocked"
     if facts["merge_state"] == "CLEAN":

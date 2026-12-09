@@ -259,10 +259,8 @@ merge gates:
 | Requested change | A qualifying review requests changes; follow up with the author. |
 | Pending reviews | Obtain the required reviews and approvals. |
 | Merge conflict | Approvals are satisfied; arrange conflict resolution with the author. |
-| CI failure | Approvals are satisfied; checks report failure or error. Arrange a fix or rerun. |
-| CI running | Approvals are satisfied; checks are still pending. |
 | Ready to merge | GitHub reports approved reviews and a clean merge gate. |
-| Merge blocked | Approvals and checks are done; another GitHub merge gate remains. |
+| Merge blocked | Approvals are satisfied; CI or another GitHub merge gate remains. |
 | Blocked | A shepherd has recorded an external dependency or manual hold. |
 
 Reviews, CI, and mergeability are refreshed every full tracking pass, including
@@ -275,18 +273,21 @@ timeout; existing Project items use batches of 50. Unchanged tracked items need
 no individual Project request or field write.
 The worker uses GitHub's effective review decision and the current head's check
 rollup. Requested changes and missing approvals take precedence over CI and merge
-gates. While reviews are outstanding, CI runs and failures do not change Status.
-After approval, conflicts, failed checks, pending checks, and remaining merge
-gates determine the stage; a clean gate produces Ready to merge.
+gates. After approval, an unresolved merge gate produces Merge blocked (or Merge
+conflict for a confirmed conflict). CI failures, pending checks, and reruns all
+remain Merge blocked. A clean gate with no failed or pending checks produces
+Ready to merge. Individual CI runs never publish their own Status; their details
+remain in GitHub's checks.
 
 Temporary API failures, missing responses, and mergeability recalculation retain
 the last confirmed stage for the same head instead of publishing Checking and
 then reverting it. API failures still appear in the worker's report and health
 checks. A new commit invalidates the saved stage: without fresh current-head
 facts, an assigned PR starts at Pending reviews. Unknown or stale facts never
-promote a PR to Ready to merge. Checking remains a legacy Project option and is
-no longer published. Only stage changes write Status; other details stay on the
-linked PR.
+promote a PR to Ready to merge. Checking, CI failure, and CI running remain legacy
+Project options and are no longer published. Saved CI stages normalize once to
+Merge blocked. Only review and merge stage changes write Status; other details
+stay on the linked PR.
 
 For an external dependency, set Status to **Blocked**. A manual hold survives
 polls and restarts; change Status to another option to release it. Automatic
