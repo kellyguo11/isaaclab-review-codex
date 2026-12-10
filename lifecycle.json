@@ -1,6 +1,6 @@
 {
   "repository": "isaac-sim/IsaacLab",
-  "chauffeurs": ["AntoineRichard", "ooctipus", "StafaH", "hujc7", "matthewtrepte", "temiroff", "maxkra15", "pbarejko", "BigTailFox", "kellyguo11"],
+  "chauffeurs": ["AntoineRichard", "ooctipus", "StafaH", "hujc7", "matthewtrepte", "temiroff", "maxkra15", "pbarejko", "BigTailFox", "kellyguo11", "nvsekkin"],
   "fairness_days": 14,
   "max_active_weight": 6,
   "max_backlog_assignments_per_poll": 3,
