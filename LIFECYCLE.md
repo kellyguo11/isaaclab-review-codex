@@ -69,6 +69,12 @@ The main queue shows open PRs; merged and closed PRs disappear automatically.
 - A refused or uncertain assignment does not stop other PRs. Pending intents
   remain durable until GitHub confirms the outcome or they can be cancelled.
   Only App-eligible roster members receive automatic assignments.
+  GitHub's App-visible assignee discovery can omit valid repository writers.
+  For configured roster members missing from that list, the worker checks their
+  repository permissions with the same App and includes verified Write/Admin
+  users. These checks are cached with discovery for one hour. Every assignment
+  still requires GitHub to confirm the requested person in the response; a
+  definitive refusal removes them from consideration until the next refresh.
 - One **Deadline** is exactly seven days after the PR originally opened,
   including backlog that has not entered active work. Pushes, stage changes,
   handoffs, reopening, and deployment do not reset it. Existing enrollment-based

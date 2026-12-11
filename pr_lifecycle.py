@@ -419,6 +419,7 @@ class GitHub:
         self.labels_written_at = 0.0
         self.week_view_filter: str | None = None
         self.assignees: set[str] = set()
+        self.assignee_permissions_checked: set[str] = set()
         self.assignees_checked = 0.0
         self.project_fields_checked = 0.0
         self.project_items: dict[str, dict | None] = {}
@@ -446,11 +447,28 @@ class GitHub:
         self.poll_assignments()
         return review._github_paginate(path, self.provider.get_token(write=False), **GITHUB_REQUEST_OPTIONS)
 
-    def eligible_chauffeurs(self) -> set[str]:
-        """Cache assignment eligibility using the worker's actual App identity."""
+    def eligible_chauffeurs(self, roster: list[str] | tuple[str, ...] = ()) -> set[str]:
+        """Supplement incomplete App discovery with verified repository writers from the roster."""
         if time.monotonic() - self.assignees_checked >= 3600 or not self.assignees_checked:
             self.assignees = {item["login"].lower() for item in self.listing(f"{self.root}/assignees")}
+            self.assignee_permissions_checked.clear()
             self.assignees_checked = time.monotonic()
+        for login in roster:
+            key = login.lower()
+            if key in self.assignees or key in self.assignee_permissions_checked:
+                continue
+            try:
+                permission = self.request(f"{self.root}/collaborators/{urllib.parse.quote(login, safe='')}/permission")
+            except RuntimeError as error:
+                if not isinstance(error.__cause__, urllib.error.HTTPError) or error.__cause__.code != 404:
+                    raise
+            else:
+                if (
+                    permission.get("permission") in {"write", "admin"}
+                    and permission.get("user", {}).get("login", "").lower() == key
+                ):
+                    self.assignees.add(key)
+            self.assignee_permissions_checked.add(key)
         return self.assignees
 
     def graphql(self, query: str, *, write: bool = False, use_project_token: bool = True, **variables: Any) -> dict:
@@ -582,10 +600,12 @@ class GitHub:
         except RuntimeError as error:
             if isinstance(error.__cause__, urllib.error.HTTPError) and error.__cause__.code in (404, 410, 422):
                 self.assignees.discard(login.lower())
+                self.assignee_permissions_checked.add(login.lower())
                 raise AssignmentRefused(str(error)) from error
             raise
         if login.lower() not in {item["login"].lower() for item in response["assignees"]}:
             self.assignees.discard(login.lower())
+            self.assignee_permissions_checked.add(login.lower())
             raise AssignmentRefused(f"GitHub refused assignment to {login}; check repository access.")
         return response
 
@@ -605,7 +625,7 @@ class GitHub:
             and not person["login"].lower().endswith(("[bot]", "-bot"))
         ]
         if not assigned:
-            eligible = self.eligible_chauffeurs()
+            eligible = self.eligible_chauffeurs(config["chauffeurs"])
             owner = next(
                 (login for login in config["chauffeurs"] if login.lower() in eligible and login.lower() != author), None
             )
@@ -1735,7 +1755,7 @@ def reconcile(
     pulls = api.open_pulls()
     eligibility_verified = True
     try:
-        eligible = api.eligible_chauffeurs()
+        eligible = api.eligible_chauffeurs(config["chauffeurs"])
     except (RuntimeError, ValueError) as error:
         eligibility_verified = False
         eligible = set()
@@ -2377,7 +2397,7 @@ def preflight(api: GitHub, config: dict) -> dict:
     except (RuntimeError, ValueError) as error:
         result["errors"].append(str(error))
     try:
-        eligible = api.eligible_chauffeurs()
+        eligible = api.eligible_chauffeurs(config["chauffeurs"])
         result["eligible_chauffeurs"] = [login for login in config["chauffeurs"] if login.lower() in eligible]
         unavailable = [login for login in config["chauffeurs"] if login.lower() not in eligible]
         if unavailable:

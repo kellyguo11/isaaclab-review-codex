@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import threading
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -108,7 +109,7 @@ class FakeGitHub:
     def open_pulls(self):
         return [copy.deepcopy(pr) for pr in self.pulls.values() if pr["state"] == "open"]
 
-    def eligible_chauffeurs(self):
+    def eligible_chauffeurs(self, roster=()):
         return {"alice", "bob"}
 
     def pull(self, number):
@@ -1074,15 +1075,60 @@ def test_backlog_reports_progress_without_intake_and_pilot_scope_limits_writes(q
     assert not queue[1].pull(1).get("enrolled_at")
 
 
-def test_unavailable_assignee_is_skipped_without_blocking_tracking(queue):
-    class LimitedGitHub(FakeGitHub):
-        def eligible_chauffeurs(self):
-            return {"bob"}
+@pytest.mark.parametrize("permission", ["write", "read", None])
+def test_missing_discovery_entry_uses_verified_roster_access_and_honors_assignment_refusals(
+    queue, monkeypatch, permission
+):
+    api = FakeGitHub([pull(1, author="Bob"), pull(2)])
+    adapter = lifecycle.GitHub("isaac-sim/IsaacLab", None, None)
+    assign = api.assign
+    discovery_reads = []
+    permission_reads = []
+    attempts = []
+    refuse_alice = False
 
-    api = LimitedGitHub([pull(1, author="Bob"), pull(2)])
-    result = run(api, queue)
-    assert result["warnings"] and not result["errors"]
-    assert api.assignments == [(2, "Bob")]
+    def listing(path):
+        assert path == f"{adapter.root}/assignees"
+        discovery_reads.append(path)
+        return [{"login": "Bob"}]
+
+    def request(path, method="GET", payload=None):
+        if method == "GET":
+            assert path == f"{adapter.root}/collaborators/Alice/permission"
+            permission_reads.append("Alice")
+            if permission is None:
+                raise RuntimeError("Permission lookup returned 404") from urllib.error.HTTPError(
+                    path, 404, "Not Found", None, None
+                )
+            return {"permission": permission, "user": {"login": "Alice"}}
+        assert method == "POST" and path.endswith("/assignees")
+        number = int(path.split("/")[-2])
+        login = payload["assignees"][0]
+        attempts.append((number, login))
+        if refuse_alice and login == "Alice":
+            return api.pull(number)  # GitHub can ignore an invalid assignee in a successful response.
+        return assign(number, login)
+
+    monkeypatch.setattr(adapter, "listing", listing)
+    monkeypatch.setattr(adapter, "request", request)
+    monkeypatch.setattr(api, "eligible_chauffeurs", adapter.eligible_chauffeurs)
+    monkeypatch.setattr(api, "assign", adapter.assign)
+    result = run(api, queue, full_reconciliation=False)
+    assert not result["errors"]
+    assert api.assignments == ([(1, "Alice"), (2, "Bob")] if permission == "write" else [(2, "Bob")])
+    assert not run(api, queue, full_reconciliation=False)["errors"]
+    assert len(discovery_reads) == 1 and permission_reads == ["Alice"]
+    if permission == "write":
+        api.pulls[1]["state"] = "closed"
+        api.pulls[3] = pull(3)
+        refuse_alice = True
+        assert run(api, queue, full_reconciliation=False)["errors"]
+        assert not queue[1].allocations(pending=True)
+        assert not run(api, queue, full_reconciliation=False)["errors"]
+        assert api.assignments[-1] == (3, "Bob")
+        assert attempts.count((3, "Alice")) == 1
+        assert permission_reads == ["Alice"]
+        assert len(queue[1].allocations()) == 3
 
 
 def test_unknown_legacy_workload_reserves_capacity_while_other_chauffeurs_continue(queue):
@@ -1233,29 +1279,6 @@ def test_state_refuses_switching_projects_before_any_writes(queue):
     with pytest.raises(ValueError, match="different Project"):
         run(api, queue)
     assert not api.writes
-
-
-def test_definitively_refused_assignment_releases_reservation_for_another_chauffeur(queue):
-    class RefusingGitHub(FakeGitHub):
-        def __init__(self, pulls):
-            super().__init__(pulls)
-            self.eligible = {"alice", "bob"}
-
-        def eligible_chauffeurs(self):
-            return self.eligible
-
-        def assign(self, number, login):
-            if login == "Alice":
-                self.eligible.discard("alice")
-                raise lifecycle.AssignmentRefused("GitHub refused assignment")
-            return super().assign(number, login)
-
-    api = RefusingGitHub([pull(1)])
-    assert run(api, queue)["errors"]
-    assert not queue[1].allocations(pending=True)
-    assert not run(api, queue)["errors"]
-    assert api.assignments == [(1, "Bob")]
-    assert len(queue[1].allocations()) == 1
 
 
 def test_published_advisory_removes_model_links_and_mentions(queue, monkeypatch):
