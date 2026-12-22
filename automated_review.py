@@ -296,6 +296,7 @@ def _github_json(
     token: str,
     method: str = "GET",
     payload: dict[str, Any] | None = None,
+    **request_options: Any,
 ) -> dict[str, Any] | list[Any]:
     """Call a GitHub JSON API endpoint."""
     return _request_json(
@@ -305,6 +306,7 @@ def _github_json(
         payload=payload,
         accept="application/vnd.github+json",
         extra_headers={"X-GitHub-Api-Version": _GITHUB_API_VERSION},
+        **request_options,
     )
 
 

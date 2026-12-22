@@ -6,6 +6,11 @@ and posts one initial comment-only review as `isaaclab-review-bot[bot]`.
 Subsequent commits are reviewed only when an authorized developer requests
 another review from the PR conversation.
 
+The independent [contribution process gate](PROCESS_CLEARANCE.md) checks every
+open PR revision for assets, Python dependencies, checkpoints, and datasets.
+It uses a separate **🚨 Process clearance needed** comment and the required
+`Contribution policy` check; ordinary code reviews cannot grant process clearance.
+
 Every pull request is reviewed by a two-model ensemble:
 
 - `azure/openai/gpt-6-sol`
