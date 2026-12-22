@@ -1,7 +1,8 @@
 # Contribution process clearance
 
 `process_clearance.py` runs independently of model code reviews and PR queue
-assignments. It detects restricted additions, publishes a `Contribution policy`
+assignments. By default it watches newly opened, ready-for-review PRs. It detects
+restricted additions, publishes a `Contribution policy`
 check on the PR head, and maintains one separate conversation comment beginning
 with **🚨 Process clearance needed** and a GitHub CAUTION callout. The comment
 lists affected categories and files. Ordinary PRs get a passing check without
@@ -59,9 +60,13 @@ from appearance; human provenance verification remains necessary.
 The worker combines deterministic file and resource checks, dependency-manifest
 comparison, and a separate structured model scan. It inspects PR titles and
 descriptions too. It checks hosted resource references and downloader code as
-well as committed artifacts. Dependency names, optional extras, build
-requirements, and declared source changes are considered; ordinary version
-bumps alone are not new dependencies. Dynamic or unsupported manifest formats
+well as committed artifacts. Dependency manifests and lockfiles are compared
+by normalized package name against the PR's merge base. Only new package names,
+including newly resolved transitive packages, require dependency clearance.
+Version constraints, Git revisions, source URLs, hashes, and archive URLs for
+existing packages do not. Package archives in lockfiles are never scanned as
+assets or datasets. The model receives the existing package inventory and cannot
+flag an inventoried package as a new dependency. Dynamic or unsupported manifest formats
 conservatively require dependency review.
 
 Model findings can add categories, never remove deterministic findings or grant
@@ -123,12 +128,18 @@ Before enabling publication:
    journalctl --user -u isaaclab-process-clearance.service -n 30 --no-pager
    ```
 
-The initial watch run evaluates **all open PRs, including drafts**, newest
-updated first. It does not silently grandfather the backlog. Scans are
-sequential, so initial coverage takes time; a required check remains missing
-and blocks merging until each PR is evaluated. Subsequent polls skip unchanged
-PRs until verification is due. A stopped worker cannot grant checks to new
-heads, but cannot revoke an already passing check while offline.
+The initial watch run records a persistent intake cutoff and leaves **all existing
+PRs alone**, including records left by earlier backlog-scanning versions. Only PRs
+opened after that cutoff are evaluated automatically. New drafts wait until they
+are marked ready. Updates to older PRs do not enroll them. Restarts preserve the
+cutoff; eligible new PRs opened while the worker was offline are picked up later.
+Use `--pr NUMBER` to explicitly evaluate an older PR. Subsequent polls skip
+unchanged eligible PRs until verification is due. Preview watch mode also persists
+the intake cutoff but never clearance decisions or GitHub writes.
+
+Before requiring the check globally, explicitly evaluate or exempt older PRs:
+their missing check would otherwise block merging. A stopped worker cannot grant
+checks to new heads, but cannot revoke an already passing check while offline.
 
 The default state file is
 `~/.local/state/isaaclab-review-bot/process-clearance.json` (or under

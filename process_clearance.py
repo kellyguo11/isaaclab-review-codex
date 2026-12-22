@@ -11,6 +11,7 @@ import argparse
 import ast
 import base64
 import configparser
+import datetime as dt
 import fcntl
 import hashlib
 import html
@@ -56,6 +57,10 @@ Dataset tooling alone is not a dataset. Training code alone is not a checkpoint.
 Files generated only at runtime (temporary captures, screenshots, procedural geometry, training
 outputs) are not distributed additions. A file-extension string alone does not establish a new
 resource; require an introduced distributed/downloaded resource or a new dependency.
+Manifest and lockfile dependencies are checked separately by package identity. Ignore version,
+pin, hash, archive URL, and source changes to existing packages. The existing_dependencies list
+identifies packages already available on the base revision; do not report them as new dependencies.
+For dependencies, package must be the distribution name; for every other category, package is empty.
 Use ai_assets only for explicit evidence that a newly introduced asset was AI-generated; never
 infer provenance from appearance or writing style. Uncertain asset provenance stays assets.
 Use the exact changed path and quote one added line containing the evidence, without its diff +
@@ -76,8 +81,9 @@ SCHEMA = {
                         "category": {"type": "string", "enum": list(CATEGORIES)},
                         "path": {"type": "string"},
                         "evidence": {"type": "string"},
+                        "package": {"type": "string"},
                     },
-                    "required": ["category", "path", "evidence"],
+                    "required": ["category", "path", "evidence", "package"],
                     "additionalProperties": False,
                 },
             }
@@ -115,10 +121,14 @@ def resource_category(value: str, *, reference: bool = False) -> str | None:
 
 
 def deterministic_findings(files: list[dict]) -> list[dict]:
-    """Detect physical resources, hosted references and install commands without model decisions."""
+    """Detect physical resources and hosted references without model decisions."""
     findings = []
     for file in files:
-        if file["status"] == "removed" or not (file["additions"] or file["status"] == "added"):
+        if (
+            file["status"] == "removed"
+            or not (file["additions"] or file["status"] == "added")
+            or dependency_manifest(file["filename"])
+        ):
             continue
         path = file["filename"]
         category = resource_category(path)
@@ -131,8 +141,6 @@ def deterministic_findings(files: list[dict]) -> list[dict]:
                 category = resource_category(resource, reference=True)
                 if category:
                     findings.append({"category": category, "path": path, "evidence": resource})
-            if re.search(r"\b(?:pip3?\s+install|uv\s+(?:pip\s+install|add))\s", line):
-                findings.append({"category": "dependencies", "path": path, "evidence": line.strip()})
             if (
                 AI_ASSET.search(line)
                 and (
@@ -172,11 +180,6 @@ def dependency_names(path: str, content: str) -> set[str]:
                 result.add(value)
                 continue
             identifier = re.sub(r"[-_.]+", "-", match[1]).lower()
-            extras = re.search(r"\[([^]]+)\]", value)
-            if extras:
-                identifier += "[" + ",".join(sorted(extra.strip().lower() for extra in extras[1].split(","))) + "]"
-            if "@" in value:
-                identifier += " @ " + value.split("@", 1)[1].strip()
             result.add(identifier)
         return result
 
@@ -199,23 +202,7 @@ def dependency_names(path: str, content: str) -> set[str]:
         dependencies.extend(value.get("packages", {}))
         dependencies.extend(value.get("dev-packages", {}))
         dependencies.extend(item["name"] for item in value.get("package", []))
-        result = names(dependencies) - {"python"}
-        for package, source in value.get("tool", {}).get("uv", {}).get("sources", {}).items():
-            result.add(f"source:{package}:{json.dumps(source, sort_keys=True)}")
-        for group in [
-            poetry.get("dependencies", {}),
-            *(group.get("dependencies", {}) for group in poetry.get("group", {}).values()),
-        ]:
-            for package, spec in group.items():
-                if isinstance(spec, dict):
-                    source = {
-                        key: spec[key]
-                        for key in ("extras", "git", "url", "path", "rev", "branch", "tag", "source")
-                        if key in spec
-                    }
-                    if source:
-                        result.add(f"source:{package}:{json.dumps(source, sort_keys=True)}")
-        return result
+        return names(dependencies) - {"python"}
     if name == "setup.py":
         dependencies = []
         for node in ast.walk(ast.parse(content)):
@@ -250,6 +237,12 @@ def snapshot(files: list[dict], findings: list[dict], policy: str) -> dict[str, 
         changes = []
         for path in paths:
             file = by_path[path]
+            if category == "dependencies" and dependency_manifest(path):
+                identities = sorted(
+                    item["evidence"] for item in findings if item["category"] == category and item["path"] == path
+                )
+                changes.append([path, identities])
+                continue
             patch = file.get("patch", "")
             lines = [line.rstrip() for line in patch.splitlines() if line.startswith(("+", "-"))]
             changes.append([path, file.get("previous_filename"), lines if patch else file["sha"]])
@@ -257,12 +250,12 @@ def snapshot(files: list[dict], findings: list[dict], policy: str) -> dict[str, 
     return categories
 
 
-def semantic_findings(files: list[dict], runtime: bot.BotConfiguration) -> list[dict]:
+def semantic_findings(files: list[dict], runtime: bot.BotConfiguration, existing_dependencies: set[str]) -> list[dict]:
     """Inspect every patch in bounded batches; malformed or incomplete results block the scan."""
     batches = [[]]
     length = 0
     for file in files:
-        if file["status"] == "removed" or not file["additions"]:
+        if file["status"] == "removed" or not file["additions"] or dependency_manifest(file["filename"]):
             continue
         item = {"path": file["filename"], "patch": file.get("patch", ""), "status": file["status"]}
         size = len(json.dumps(item))
@@ -281,7 +274,8 @@ def semantic_findings(files: list[dict], runtime: bot.BotConfiguration) -> list[
         failures = []
         for model in runtime.review_models:
             try:
-                payload = review._chat_completions_payload(model, PROMPT, json.dumps(batch), SCHEMA)
+                context = {"existing_dependencies": sorted(existing_dependencies), "files": batch}
+                payload = review._chat_completions_payload(model, PROMPT, json.dumps(context), SCHEMA)
                 payload["max_tokens"] = 8192
                 response = review._request_json(
                     review._NVIDIA_CHAT_COMPLETIONS_URL,
@@ -295,12 +289,14 @@ def semantic_findings(files: list[dict], runtime: bot.BotConfiguration) -> list[
                 if set(result) != {"findings"} or not isinstance(result["findings"], list):
                     raise ValueError("Invalid findings response")
                 batch_paths = {item["path"] for item in batch}
+                batch_findings = []
                 for item in result["findings"]:
                     if (
-                        set(item) != {"category", "path", "evidence"}
+                        set(item) != {"category", "path", "evidence", "package"}
                         or item["category"] not in CATEGORIES
                         or item["path"] not in batch_paths
                         or not isinstance(item["evidence"], str)
+                        or not isinstance(item["package"], str)
                         or not item["evidence"].strip()
                         or not item["evidence"].lstrip("+").strip()
                         or not any(
@@ -310,7 +306,16 @@ def semantic_findings(files: list[dict], runtime: bot.BotConfiguration) -> list[
                         )
                     ):
                         raise ValueError("Finding does not identify evidence on an added line")
-                findings.extend(result["findings"])
+                    if item["category"] == "dependencies":
+                        if not re.fullmatch(r"[A-Za-z0-9][\w.-]*", item["package"]):
+                            raise ValueError("Dependency finding must identify a package")
+                        package = re.sub(r"[-_.]+", "-", item["package"]).lower()
+                        if package in existing_dependencies:
+                            continue
+                    elif item["package"]:
+                        raise ValueError("Only dependency findings can identify a package")
+                    batch_findings.append(item)
+                findings.extend(batch_findings)
                 break
             except (RuntimeError, ValueError, TypeError, KeyError) as error:
                 failures.append(f"{model}: {error}")
@@ -392,23 +397,24 @@ class Gate:
             }
         )
         findings = deterministic_findings(files)
+        comparison = self.request(f"{self.root}/compare/{pr['base']['sha']}...{pr['head']['sha']}")
+        base = comparison["merge_base_commit"]["sha"]
+        existing_dependencies = dependency_names("pyproject.toml", self.content("pyproject.toml", base))
         for file in files:
             path = file["filename"]
             if file["status"] == "removed" or not file["additions"] or not dependency_manifest(path):
                 continue
             current = self.content(path, pr["head"]["sha"])
-            previous = (
-                ""
-                if file["status"] == "added"
-                else self.content(file.get("previous_filename", path), pr["base"]["sha"])
-            )
+            previous = "" if file["status"] == "added" else self.content(file.get("previous_filename", path), base)
             try:
-                additions = dependency_names(path, current) - dependency_names(path, previous)
+                previous_names = dependency_names(path, previous)
+                existing_dependencies.update(previous_names)
+                additions = dependency_names(path, current) - previous_names
             except (ValueError, SyntaxError, TypeError, KeyError, configparser.Error):
                 additions = {"Manifest changes require dependency review"}
             if additions:
                 findings.append({"category": "dependencies", "path": path, "evidence": ", ".join(sorted(additions))})
-        findings.extend(semantic_findings(files, self.runtime))
+        findings.extend(semantic_findings(files, self.runtime, existing_dependencies))
         scopes = snapshot(files, findings, self.policy)
         record.update(scan_key=key, findings=findings, snapshot=scopes)
         return findings, scopes
@@ -691,6 +697,10 @@ def main() -> None:
         )
         if state.get("repository") != runtime.repository:
             raise ValueError("Policy state belongs to another repository")
+        if args.watch and "watch_started_at" not in state:
+            state["watch_started_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+            # Persist the intake boundary before scanning; restarts must not admit the backlog.
+            bot._save_private_json(args.state_file, state)
         gate = Gate(runtime, provider, state)
         if args.apply:
             # Discover missing App permissions before publishing any partial policy state.
@@ -702,6 +712,12 @@ def main() -> None:
                 else gate.listing(f"{gate.root}/pulls?state=open&sort=updated&direction=desc")
             )
             for pr in pulls:
+                if args.watch and (
+                    bot._parse_github_timestamp(pr["created_at"])
+                    < bot._parse_github_timestamp(state["watch_started_at"])
+                    or pr["draft"]
+                ):
+                    continue
                 record = state.get("pulls", {}).get(str(pr["number"]), {})
                 if args.watch and (
                     record.get("last_updated_at") == pr["updated_at"]

@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -39,7 +40,7 @@ class GitHub:
         self.comments = []
         self.checks = []
         self.writes = []
-        self.manifests = {}
+        self.manifests = {"pyproject.toml?ref=base": ""}
         self.members = {"maintainer": ("active", "write")}
         self.semantic = []
         self.model_failure = False
@@ -87,6 +88,8 @@ class GitHub:
                 check = next(item for item in self.checks if item["id"] == int(path.rsplit("/", 1)[1]))
                 check.update(payload)
             return copy.deepcopy(check)
+        if "/compare/" in path:
+            return {"merge_base_commit": {"sha": "base"}}
         if method == "POST" and path.endswith("/comments"):
             comment = self.command(payload["body"], "isaaclab-review-bot[bot]")
             comment["user"]["type"] = "Bot"
@@ -96,7 +99,7 @@ class GitHub:
             self.clock += 1
             comment.update(payload, updated_at=f"2026-12-21T00:00:{self.clock:02}Z")
             return copy.deepcopy(comment)
-        if path.endswith("/pulls/42"):
+        if path.rsplit("/", 1)[0].endswith("/pulls"):
             return copy.deepcopy({**self.pr, "changed_files": len(self.files)})
         if "/memberships/" in path:
             return {"state": self.members.get(path.rsplit("/", 1)[1], ("none", "read"))[0]}
@@ -319,7 +322,12 @@ def test_model_supplements_rules_with_downloader_evidence_but_cannot_invent_evid
     gate, github = worker
     github.files = [github.file("download.py", '+download("training trajectories", bucket)')]
     github.semantic = [
-        {"category": "datasets", "path": "download.py", "evidence": '+download("training trajectories", bucket)'}
+        {
+            "category": "datasets",
+            "path": "download.py",
+            "evidence": '+download("training trajectories", bucket)',
+            "package": "",
+        }
     ]
     assert gate.evaluate(42, apply=True)["conclusion"] == "failure"
     assert "**Datasets**" in github.comments[-1]["body"]
@@ -329,15 +337,26 @@ def test_model_supplements_rules_with_downloader_evidence_but_cannot_invent_evid
     assert "could not complete" in result["comment"]
 
 
-def test_new_dependencies_detected_without_blocking_plain_version_bump(worker):
+@pytest.mark.parametrize(
+    "previous,current",
+    [
+        ("numpy>=1", "numpy>=2"),
+        ("numpy @ git+https://example.com/numpy.git@old", "numpy @ git+https://example.com/numpy.git@new"),
+    ],
+)
+def test_new_dependencies_detected_without_blocking_existing_package_updates(worker, previous, current):
     gate, github = worker
     github.pr["title"] = "Update dependency"
     github.files = [
-        github.file("pyproject.toml", '-dependencies = ["numpy>=1"]\n+dependencies = ["numpy>=2"]', status="modified")
+        github.file(
+            "pyproject.toml",
+            f"-dependencies = {json.dumps([previous])}\n+dependencies = {json.dumps([current])}",
+            status="modified",
+        )
     ]
     github.manifests = {
-        "pyproject.toml?ref=base": '[project]\ndependencies = ["numpy>=1"]',
-        "pyproject.toml?ref=head1": '[project]\ndependencies = ["numpy>=2"]',
+        "pyproject.toml?ref=base": "[project]\ndependencies = " + json.dumps([previous]),
+        "pyproject.toml?ref=head1": "[project]\ndependencies = " + json.dumps([current]),
     }
     assert gate.evaluate(42, apply=True)["conclusion"] == "success"
     assert not github.comments
@@ -377,3 +396,86 @@ def test_checkpoint_and_dataset_code_names_do_not_count_as_artifacts(worker):
     result = gate.evaluate(42, apply=True)
     assert result["conclusion"] == "failure"
     assert set(gate.state["pulls"]["42"]["snapshot"]) == {"datasets", "checkpoints"}
+
+
+def test_lockfile_version_and_git_pin_updates_only_gate_new_package_names(worker):
+    gate, github = worker
+    old = '[[package]]\nname = "fovi"\nversion = "2.7.0"\nsource = { git = "https://example.com/fovi?rev=old" }\nsdist = {url = "https://example.com/fovi-2.7.0.tar.gz"}\n'
+    new = old.replace("2.7.0", "2.7.1").replace("?rev=old", "?rev=new")
+    github.pr.update(title="Bump fovi to 2.7.1", body="Existing fovi dependency updated to 2.7.1.")
+    github.files = [
+        github.file("uv.lock", '+sdist = {url = "https://example.com/fovi-2.7.1.tar.gz"}', status="modified")
+    ]
+    github.manifests.update({"uv.lock?ref=base": old, "uv.lock?ref=head1": new})
+    # Even a model misclassification in the description cannot make an existing package new.
+    github.semantic = [
+        {
+            "category": "dependencies",
+            "path": policy.DESCRIPTION_PATH,
+            "evidence": "Existing fovi dependency updated to 2.7.1.",
+            "package": "fovi",
+        }
+    ]
+    assert gate.evaluate(42, apply=True)["conclusion"] == "success"
+    assert not github.comments
+
+    github.pr["head"]["sha"] = "head2"
+    github.manifests["uv.lock?ref=head2"] = new + '\n[[package]]\nname = "new-lib"\nversion = "1.0"\n'
+    github.files[0] = github.file("uv.lock", '+name = "new-lib"\n+version = "1.0"', status="modified")
+    result = gate.evaluate(42, apply=True)
+    assert result["conclusion"] == "failure"
+    assert set(gate.state["pulls"]["42"]["snapshot"]) == {"dependencies"}
+    assert any(item["evidence"] == "new-lib" for item in gate.state["pulls"]["42"]["findings"])
+
+
+def test_watch_only_admits_new_ready_prs_and_preserves_boundary_on_restart(worker, monkeypatch, tmp_path):
+    gate, github = worker
+    state_file = tmp_path / "watch.json"
+    # Migrate state produced by the old backlog-scanning worker without enrolling those PRs.
+    bot._save_private_json(state_file, {"repository": gate.runtime.repository, "pulls": {"42": {}}})
+    github.pr["created_at"] = "2000-01-01T00:00:00Z"
+    gate.runtime.client_id = "client"
+    gate.runtime.private_key_path = tmp_path / "key.pem"
+    original_listing = github.listing
+
+    def listing(path, token):
+        if "/pulls?state=open" in path:
+            return [copy.deepcopy(github.pr)]
+        return original_listing(path, token)
+
+    monkeypatch.setattr(policy.review, "_github_paginate", listing)
+    monkeypatch.setattr(policy.bot, "_load_configuration", lambda: gate.runtime)
+    monkeypatch.setattr(policy.bot, "_reject_personal_github_credentials", lambda: None)
+    monkeypatch.setattr(policy.bot, "GitHubAppTokenProvider", lambda *args, **kwargs: gate.provider)
+    monkeypatch.setattr(sys, "argv", ["process_clearance.py", "--watch", "--apply", "--state-file", str(state_file)])
+    polls = 0
+
+    def advance(_):
+        nonlocal polls
+        polls += 1
+        if polls == 1:
+            assert not github.writes
+            github.pr.update(number=43, created_at="2099-01-01T00:00:00Z", draft=True)
+        elif polls == 2:
+            assert not github.writes
+            github.pr["draft"] = False
+        else:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(policy.time, "sleep", advance)
+    with pytest.raises(KeyboardInterrupt):
+        policy.main()
+    saved = json.loads(state_file.read_text())
+    boundary = saved["watch_started_at"]
+    assert "43" in saved["pulls"] and saved["pulls"]["42"] == {}
+    assert github.checks[-1]["conclusion"] == "failure"
+    github.writes.clear()
+
+    def stop(_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(policy.time, "sleep", stop)
+    with pytest.raises(KeyboardInterrupt):
+        policy.main()
+    assert not github.writes
+    assert json.loads(state_file.read_text())["watch_started_at"] == boundary
