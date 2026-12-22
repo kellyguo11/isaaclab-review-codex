@@ -60,7 +60,14 @@ from appearance; human provenance verification remains necessary.
 The worker combines deterministic file and resource checks, dependency-manifest
 comparison, and a separate structured model scan. It inspects PR titles and
 descriptions too. It checks hosted resource references and downloader code as
-well as committed artifacts. Dependency manifests and lockfiles are compared
+well as committed artifacts. Adding an asset reference is not automatically an
+asset release: task migrations and references already present in removed code,
+unchanged diff context, or the previous version of a changed Python file are
+excluded. Documentation code examples do not introduce assets; embedded new
+media can. A new external asset needs a concrete new path or URL as evidence,
+and committed asset files remain checked directly.
+
+Dependency manifests and lockfiles are compared
 by normalized package name against the PR's merge base. Only new package names,
 including newly resolved transitive packages, require dependency clearance.
 Version constraints, Git revisions, source URLs, hashes, and archive URLs for

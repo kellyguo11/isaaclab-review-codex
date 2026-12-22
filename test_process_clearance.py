@@ -479,3 +479,49 @@ def test_watch_only_admits_new_ready_prs_and_preserves_boundary_on_restart(worke
         policy.main()
     assert not github.writes
     assert json.loads(state_file.read_text())["watch_started_at"] == boundary
+
+
+def test_corrected_asset_path_in_documentation_is_not_an_asset_release(worker):
+    gate, github = worker
+    path = "docs/schema_cfgs.rst"
+    reference = "{ISAACLAB_NUCLEUS_DIR}/Robots/FrankaEmika/franka_panda.usda"
+    github.files = [github.file(path, '+usd_path=f"' + reference + '",', status="modified")]
+    github.semantic = [{"category": "assets", "path": path, "evidence": reference, "package": ""}]
+    assert gate.evaluate(42, apply=True)["conclusion"] == "success"
+    assert not github.comments
+
+    # Embedding new media is a release, rather than an example reference.
+    github.pr["head"]["sha"] = "head2"
+    image = "https://example.com/new-illustration.png"
+    github.files[0] = github.file(path, "+.. image:: " + image, status="modified")
+    github.semantic = [{"category": "assets", "path": path, "evidence": image, "package": ""}]
+    assert gate.evaluate(42, apply=True)["conclusion"] == "failure"
+
+
+@pytest.mark.parametrize("source", ["removed-config", "retained-config"])
+def test_reusing_existing_assets_does_not_require_release_clearance(worker, source):
+    gate, github = worker
+    path = "tasks/pour_cfg.py"
+    old = 'CUPS = "Contrib/MPM/Pour/franka_pour_cups.usda"\nTABLE = f"{ISAAC_NUCLEUS_DIR}/Props/Mounts/SeattleLabTable/table_instanceable.usd"'
+    cups = "{ISAACLAB_NUCLEUS_DIR}/Contrib/MPM/Pour/franka_pour_cups.usda"
+    table = "{ISAAC_NUCLEUS_DIR}/Props/Mounts/SeattleLabTable/table_instanceable.usd"
+    current = '+cups = f"' + cups + '"\n+table = f"' + table + '"'
+    github.files = [github.file(path, current, status="added" if source == "removed-config" else "modified")]
+    if source == "removed-config":
+        github.files.append(
+            github.file("tasks/old_cfg.py", "\n".join("-" + line for line in old.splitlines()), status="removed")
+        )
+    else:
+        github.manifests[path + "?ref=base"] = old
+    github.semantic = [
+        {"category": "assets", "path": path, "evidence": value, "package": ""} for value in [cups, table]
+    ]
+    assert gate.evaluate(42, apply=True)["conclusion"] == "success"
+    assert not github.comments
+
+    # A genuinely new asset on the same server still requires clearance.
+    github.pr["head"]["sha"] = "head2"
+    new_cup = "{ISAACLAB_NUCLEUS_DIR}/Contrib/MPM/Pour/new_cup.usda"
+    github.files[0] = github.file(path, '+cups = f"' + new_cup + '"', status=github.files[0]["status"])
+    github.semantic = [{"category": "assets", "path": path, "evidence": new_cup, "package": ""}]
+    assert gate.evaluate(42, apply=True)["conclusion"] == "failure"

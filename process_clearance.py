@@ -57,6 +57,10 @@ Dataset tooling alone is not a dataset. Training code alone is not a checkpoint.
 Files generated only at runtime (temporary captures, screenshots, procedural geometry, training
 outputs) are not distributed additions. A file-extension string alone does not establish a new
 resource; require an introduced distributed/downloaded resource or a new dependency.
+An asset URL in an added line is not itself a newly released asset. Ignore task migrations,
+reused configs, corrected documentation examples and existing_resources references from the base.
+For a new external asset, cite its concrete new path or URL, not a constructor/import/export.
+Documentation only introduces an asset when it embeds new media, not when a code example uses one.
 Manifest and lockfile dependencies are checked separately by package identity. Ignore version,
 pin, hash, archive URL, and source changes to existing packages. The existing_dependencies list
 identifies packages already available on the base revision; do not report them as new dependencies.
@@ -139,7 +143,7 @@ def deterministic_findings(files: list[dict]) -> list[dict]:
         for line in added_lines(file):
             for resource in RESOURCE.findall(line):
                 category = resource_category(resource, reference=True)
-                if category:
+                if category and category != "assets":
                     findings.append({"category": category, "path": path, "evidence": resource})
             if (
                 AI_ASSET.search(line)
@@ -151,6 +155,27 @@ def deterministic_findings(files: list[dict]) -> list[dict]:
             ):
                 findings.append({"category": "ai_assets", "path": path, "evidence": line.strip()})
     return findings
+
+
+def resource_references(text: str) -> set[str]:
+    """Recover URLs and quoted artifact paths, including relative paths in old configs."""
+    values = set(RESOURCE.findall(text))
+    for value in re.findall(r"""["']([^"'\n]+)["']""", text):
+        if resource_category(value, reference=True):
+            values.add(value)
+    return {re.sub(r"^\{(?:ISAACLAB|ISAAC)_NUCLEUS_DIR\}/", "", value).rstrip("/,;") for value in values}
+
+
+def new_asset_reference(file: dict, evidence: str, existing_resources: set[str]) -> bool:
+    """Require concrete introduction evidence rather than an added use of an existing asset."""
+    if resource_category(file["filename"]) == "assets":
+        return True
+    evidence = evidence.removeprefix("+").strip()
+    lines = [line for line in added_lines(file) if evidence in line]
+    if Path(file["filename"]).suffix.lower() in {".md", ".rst", ".html"}:
+        lines = [line for line in lines if re.search(r"!\[[^]]*\]\(|\.\.\s+(?:image|figure)::|<img\b", line)]
+    references = set().union(*(resource_references(line) for line in lines))
+    return bool(references - existing_resources)
 
 
 def dependency_manifest(path: str) -> bool:
@@ -250,7 +275,9 @@ def snapshot(files: list[dict], findings: list[dict], policy: str) -> dict[str, 
     return categories
 
 
-def semantic_findings(files: list[dict], runtime: bot.BotConfiguration, existing_dependencies: set[str]) -> list[dict]:
+def semantic_findings(
+    files: list[dict], runtime: bot.BotConfiguration, existing_dependencies: set[str], existing_resources: set[str]
+) -> list[dict]:
     """Inspect every patch in bounded batches; malformed or incomplete results block the scan."""
     batches = [[]]
     length = 0
@@ -274,7 +301,11 @@ def semantic_findings(files: list[dict], runtime: bot.BotConfiguration, existing
         failures = []
         for model in runtime.review_models:
             try:
-                context = {"existing_dependencies": sorted(existing_dependencies), "files": batch}
+                context = {
+                    "existing_dependencies": sorted(existing_dependencies),
+                    "existing_resources": sorted(existing_resources),
+                    "files": batch,
+                }
                 payload = review._chat_completions_payload(model, PROMPT, json.dumps(context), SCHEMA)
                 payload["max_tokens"] = 8192
                 response = review._request_json(
@@ -314,6 +345,10 @@ def semantic_findings(files: list[dict], runtime: bot.BotConfiguration, existing
                             continue
                     elif item["package"]:
                         raise ValueError("Only dependency findings can identify a package")
+                    if item["category"] == "assets" and not new_asset_reference(
+                        by_path[item["path"]], item["evidence"], existing_resources
+                    ):
+                        continue
                     batch_findings.append(item)
                 findings.extend(batch_findings)
                 break
@@ -400,6 +435,17 @@ class Gate:
         comparison = self.request(f"{self.root}/compare/{pr['base']['sha']}...{pr['head']['sha']}")
         base = comparison["merge_base_commit"]["sha"]
         existing_dependencies = dependency_names("pyproject.toml", self.content("pyproject.toml", base))
+        existing_resources = set()
+        for file in files:
+            old_lines = [line[1:] for line in file.get("patch", "").splitlines() if line.startswith(("-", " "))]
+            existing_resources.update(resource_references("\n".join(old_lines)))
+            if (
+                file["status"] == "modified"
+                and file["filename"].endswith(".py")
+                and resource_references(file.get("patch", ""))
+            ):
+                previous = self.content(file.get("previous_filename", file["filename"]), base)
+                existing_resources.update(resource_references(previous))
         for file in files:
             path = file["filename"]
             if file["status"] == "removed" or not file["additions"] or not dependency_manifest(path):
@@ -414,7 +460,7 @@ class Gate:
                 additions = {"Manifest changes require dependency review"}
             if additions:
                 findings.append({"category": "dependencies", "path": path, "evidence": ", ".join(sorted(additions))})
-        findings.extend(semantic_findings(files, self.runtime, existing_dependencies))
+        findings.extend(semantic_findings(files, self.runtime, existing_dependencies, existing_resources))
         scopes = snapshot(files, findings, self.policy)
         record.update(scan_key=key, findings=findings, snapshot=scopes)
         return findings, scopes
