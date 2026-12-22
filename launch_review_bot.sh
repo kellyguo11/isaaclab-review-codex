@@ -11,6 +11,11 @@ set -euo pipefail
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly DEFAULT_ENV_FILE="${HOME}/.config/isaaclab-review-bot/environment"
 readonly REVIEW_BOT_ENV_FILE="${ISAACLAB_REVIEW_BOT_ENV_FILE:-${DEFAULT_ENV_FILE}}"
+bot_entrypoint="local_review_bot.py"
+if [[ "${1:-}" == "--process-clearance" ]]; then
+    bot_entrypoint="process_clearance.py"
+    shift
+fi
 
 fail() {
     printf 'isaaclab-review-bot: %s\n' "$1" >&2
@@ -40,4 +45,4 @@ if (( $# == 0 )); then
     set -- --watch
 fi
 
-exec uv --directory "${SCRIPT_DIR}" run --no-project python -u "${SCRIPT_DIR}/local_review_bot.py" "$@"
+exec uv --directory "${SCRIPT_DIR}" run --no-project python -u "${SCRIPT_DIR}/${bot_entrypoint}" "$@"

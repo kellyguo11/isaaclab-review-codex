@@ -82,19 +82,21 @@ class _CommandPollState:
 class GitHubAppTokenProvider:
     """Mint repository-scoped GitHub App installation tokens."""
 
-    def __init__(self, repository: str, client_id: str, private_key_path: Path):
+    def __init__(self, repository: str, client_id: str, private_key_path: Path, *, process_clearance: bool = False):
         """Initialize the token provider.
 
         Args:
             repository: Repository in ``owner/name`` form.
             client_id: GitHub App client ID.
             private_key_path: App private key PEM file.
+            process_clearance: Request Checks and organization membership access for the policy worker.
         """
         _split_repository(repository)
         _validate_private_key(private_key_path)
         self._repository = repository
         self._client_id = client_id
         self._private_key_path = private_key_path
+        self._process_clearance = process_clearance
         self._tokens: dict[bool, _CachedToken] = {}
 
     def get_token(self, write: bool) -> str:
@@ -138,6 +140,8 @@ class GitHubAppTokenProvider:
         }
         if write:
             permissions["issues"] = "write"
+        if self._process_clearance:
+            permissions.update(checks="write" if write else "read", members="read")
         response = _github_app_json(
             f"/app/installations/{installation['id']}/access_tokens",
             app_jwt,
@@ -158,6 +162,7 @@ class GitHubAppTokenProvider:
             "contents": "read",
             "pull_requests": pull_request_access,
             **({"issues": "write"} if write else {}),
+            **({"checks": "write" if write else "read", "members": "read"} if self._process_clearance else {}),
         }
         if any(permissions.get(name) != access for name, access in expected_permissions.items()):
             raise RuntimeError(f"GitHub returned unexpected installation-token permissions: {permissions}.")

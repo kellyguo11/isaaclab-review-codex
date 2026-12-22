@@ -187,13 +187,17 @@ def test_token_provider_requests_one_repository_and_read_only_permissions(monkey
     assert stat.S_IMODE(private_key_path.stat().st_mode) == 0o600
 
 
-def test_write_token_includes_issue_reaction_permission(monkeypatch, tmp_path) -> None:
-    """A posting token should be able to acknowledge review starts on PR comments."""
+@pytest.mark.parametrize("process_clearance", [False, True])
+def test_write_token_includes_worker_permissions(monkeypatch, tmp_path, process_clearance) -> None:
+    """Only the policy worker requests Checks write and organization membership access."""
     local_bot = _load_local_bot()
     private_key_path = tmp_path / "app.pem"
     private_key_path.write_text("private key fixture", encoding="utf-8")
     private_key_path.chmod(0o600)
     calls = []
+    expected_permissions = {"contents": "read", "issues": "write", "pull_requests": "write"}
+    if process_clearance:
+        expected_permissions.update(checks="write", members="read")
 
     monkeypatch.setattr(local_bot, "_create_app_jwt", lambda client_id, key_path: "app-jwt")
 
@@ -206,17 +210,19 @@ def test_write_token_includes_issue_reaction_permission(monkeypatch, tmp_path) -
         return {
             "token": "installation-token",
             "expires_at": "2099-01-01T00:00:00Z",
-            "permissions": {"contents": "read", "issues": "write", "pull_requests": "write"},
+            "permissions": expected_permissions,
         }
 
     monkeypatch.setattr(local_bot, "_github_app_json", fake_github_app_json)
     monkeypatch.setattr(local_bot.automated_review, "_verify_installation_token", lambda repository, token: None)
-    provider = local_bot.GitHubAppTokenProvider("isaac-sim/IsaacLab", "client-id", private_key_path)
+    provider = local_bot.GitHubAppTokenProvider(
+        "isaac-sim/IsaacLab", "client-id", private_key_path, process_clearance=process_clearance
+    )
 
     assert provider.get_token(write=True) == "installation-token"
     assert calls[-1][3] == {
         "repositories": ["IsaacLab"],
-        "permissions": {"contents": "read", "issues": "write", "pull_requests": "write"},
+        "permissions": expected_permissions,
     }
 
 
